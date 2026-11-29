@@ -53,6 +53,66 @@ impl PackedTernary {
     }
 }
 
+
+/// D5 Track #42: Ultra-compact 5-trits-in-1-byte packing (3^5 = 243 < 256 -> 1.60 bits/weight, 20% smaller than 2-bit).
+#[derive(Clone, Debug)]
+pub struct PackedTernary5 {
+    pub rows: usize,
+    pub cols: usize,
+    pub scale: f32,
+    pub data: Vec<u8>,
+}
+
+impl PackedTernary5 {
+    pub fn pack(q: &[i8], rows: usize, cols: usize, scale: f32) -> Self {
+        assert_eq!(q.len(), rows * cols);
+        let packed_len = (q.len() + 4) / 5;
+        let mut data = vec![0u8; packed_len];
+        for (chunk_idx, chunk) in q.chunks(5).enumerate() {
+            let mut code: u8 = 0;
+            let mut pow: u8 = 1;
+            for &v in chunk {
+                let d: u8 = match v {
+                    -1 => 0,
+                    0 => 1,
+                    _ => 2,
+                };
+                code += d * pow;
+                pow = pow.wrapping_mul(3);
+            }
+            data[chunk_idx] = code;
+        }
+        Self { rows, cols, scale, data }
+    }
+
+    pub fn unpack(&self) -> Vec<i8> {
+        let total = self.rows * self.cols;
+        let mut out = vec![0i8; total];
+        for (chunk_idx, &byte) in self.data.iter().enumerate() {
+            let mut rem = byte;
+            let base = chunk_idx * 5;
+            for k in 0..5 {
+                let idx = base + k;
+                if idx >= total {
+                    break;
+                }
+                let d = rem % 3;
+                rem /= 3;
+                out[idx] = match d {
+                    0 => -1,
+                    1 => 0,
+                    _ => 1,
+                };
+            }
+        }
+        out
+    }
+
+    pub fn byte_size(&self) -> usize {
+        self.data.len() + 4
+    }
+}
+
 /// BitNet b1.58 absmean ternary quantization:
 /// gamma = mean(|W|), W_q = round_clip(W / gamma, -1, 1) in {-1, 0, +1}.
 pub fn quantize_ternary_absmean(w: &[f32]) -> (Vec<i8>, f32) {
@@ -341,27 +401,279 @@ unsafe fn packed_row_dot_avx2(x: &[f32], data: &[u8], base: usize, cols: usize) 
     total
 }
 
-/// Direct packed 2-bit ternary matvec for ultra-fast CPU inference (AVX2 + Rayon, zero float multiplies).
-pub fn packed_ternary_matvec(x: &[f32], packed: &PackedTernary) -> Vec<f32> {
+/// D16: 4-row register-blocked AVX2 packed 2-bit ternary GEMV kernel.
+/// Loads activation vector vx ONCE and unpacks 4 packed rows (32 ternary weights/iter) in registers,
+/// with full bounds-safe scalar tail handling for arbitrary cols and unaligned bases.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn packed_row4_dot_avx2(
+    x: &[f32],
+    data: &[u8],
+    b0_bit: usize,
+    b1_bit: usize,
+    b2_bit: usize,
+    b3_bit: usize,
+    cols: usize,
+) -> (f32, f32, f32, f32) {
+    if (b0_bit & 3) != 0 || (b1_bit & 3) != 0 || (b2_bit & 3) != 0 || (b3_bit & 3) != 0 {
+        return (
+            packed_row_dot_avx2(x, data, b0_bit, cols),
+            packed_row_dot_avx2(x, data, b1_bit, cols),
+            packed_row_dot_avx2(x, data, b2_bit, cols),
+            packed_row_dot_avx2(x, data, b3_bit, cols),
+        );
+    }
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let zero_ps = _mm256_setzero_ps();
+    let sign_bit = _mm256_set1_ps(-0.0f32);
+    let shifts_l = _mm256_setr_epi32(30, 28, 26, 24, 22, 20, 18, 16);
+    let xp = x.as_ptr();
+    let dp = data.as_ptr();
+    let (r0, r1, r2, r3) = (b0_bit >> 2, b1_bit >> 2, b2_bit >> 2, b3_bit >> 2);
+    let mut i = 0usize;
+
+    while i + 8 <= cols {
+        let vx = _mm256_loadu_ps(xp.add(i));
+        let vx_neg = _mm256_xor_ps(vx, sign_bit);
+        let off = i >> 2;
+
+        macro_rules! accum_row {
+            ($acc:ident, $row_off:expr) => {
+                let w = (dp.add($row_off + off) as *const u16).read_unaligned() as i32;
+                let s = _mm256_sllv_epi32(_mm256_set1_epi32(w), shifts_l);
+                let s_pos = _mm256_add_epi32(s, s);
+                let t = _mm256_blendv_ps(zero_ps, vx, _mm256_castsi256_ps(s_pos));
+                let t = _mm256_blendv_ps(t, vx_neg, _mm256_castsi256_ps(s));
+                $acc = _mm256_add_ps($acc, t);
+            };
+        }
+
+        accum_row!(a0, r0);
+        accum_row!(a1, r1);
+        accum_row!(a2, r2);
+        accum_row!(a3, r3);
+
+        i += 8;
+    }
+
+    let mut t0 = hsum256_ps(a0);
+    let mut t1 = hsum256_ps(a1);
+    let mut t2 = hsum256_ps(a2);
+    let mut t3 = hsum256_ps(a3);
+
+    while i < cols {
+        let xv = *xp.add(i);
+        let idx0 = b0_bit + i;
+        match (*dp.add(idx0 >> 2) >> ((idx0 & 3) * 2)) & 3 { 1 => t0 += xv, 2 => t0 -= xv, _ => {} }
+        let idx1 = b1_bit + i;
+        match (*dp.add(idx1 >> 2) >> ((idx1 & 3) * 2)) & 3 { 1 => t1 += xv, 2 => t1 -= xv, _ => {} }
+        let idx2 = b2_bit + i;
+        match (*dp.add(idx2 >> 2) >> ((idx2 & 3) * 2)) & 3 { 1 => t2 += xv, 2 => t2 -= xv, _ => {} }
+        let idx3 = b3_bit + i;
+        match (*dp.add(idx3 >> 2) >> ((idx3 & 3) * 2)) & 3 { 1 => t3 += xv, 2 => t3 -= xv, _ => {} }
+        i += 1;
+    }
+    (t0, t1, t2, t3)
+}
+
+/// Track #36: 8-row register-blocked AVX2 packed 2-bit ternary GEMV kernel.
+/// Loads activation vector vx ONCE and unpacks 8 packed rows (64 ternary weights per vx load)
+/// using single-accumulator bit-31 sign/blendv selection (zero float multiplies, zero YMM spills)
+/// with `_mm_prefetch` and full bounds-safe scalar tail handling for arbitrary cols and unaligned bases.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn packed_row8_dot_avx2(
+    x: &[f32],
+    data: &[u8],
+    bases: [usize; 8],
+    cols: usize,
+) -> [f32; 8] {
+    if ((bases[0] | bases[1] | bases[2] | bases[3] | bases[4] | bases[5] | bases[6] | bases[7]) & 3) != 0 {
+        return [
+            packed_row_dot_avx2(x, data, bases[0], cols),
+            packed_row_dot_avx2(x, data, bases[1], cols),
+            packed_row_dot_avx2(x, data, bases[2], cols),
+            packed_row_dot_avx2(x, data, bases[3], cols),
+            packed_row_dot_avx2(x, data, bases[4], cols),
+            packed_row_dot_avx2(x, data, bases[5], cols),
+            packed_row_dot_avx2(x, data, bases[6], cols),
+            packed_row_dot_avx2(x, data, bases[7], cols),
+        ];
+    }
+
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let mut a4 = _mm256_setzero_ps();
+    let mut a5 = _mm256_setzero_ps();
+    let mut a6 = _mm256_setzero_ps();
+    let mut a7 = _mm256_setzero_ps();
+
+    let zero_ps = _mm256_setzero_ps();
+    let sign_bit = _mm256_set1_ps(-0.0f32);
+    let shifts_l = _mm256_setr_epi32(30, 28, 26, 24, 22, 20, 18, 16);
+
+    let xp = x.as_ptr();
+    let dp = data.as_ptr();
+    let r0 = bases[0] >> 2;
+    let r1 = bases[1] >> 2;
+    let r2 = bases[2] >> 2;
+    let r3 = bases[3] >> 2;
+    let r4 = bases[4] >> 2;
+    let r5 = bases[5] >> 2;
+    let r6 = bases[6] >> 2;
+    let r7 = bases[7] >> 2;
+
+    // Prefetch initial cachelines for all 8 rows
+    _mm_prefetch(dp.add(r0) as *const i8, _MM_HINT_T0);
+    _mm_prefetch(dp.add(r1) as *const i8, _MM_HINT_T0);
+    _mm_prefetch(dp.add(r2) as *const i8, _MM_HINT_T0);
+    _mm_prefetch(dp.add(r3) as *const i8, _MM_HINT_T0);
+    _mm_prefetch(dp.add(r4) as *const i8, _MM_HINT_T0);
+    _mm_prefetch(dp.add(r5) as *const i8, _MM_HINT_T0);
+    _mm_prefetch(dp.add(r6) as *const i8, _MM_HINT_T0);
+    _mm_prefetch(dp.add(r7) as *const i8, _MM_HINT_T0);
+
+    let mut i = 0usize;
+
+    // 64-weight inner loop per activation load (8 rows x 8 lanes = 64 ternary weights/iter)
+    while i + 8 <= cols {
+        let vx = _mm256_loadu_ps(xp.add(i));
+        let vx_neg = _mm256_xor_ps(vx, sign_bit);
+        let off = i >> 2;
+
+        if (off & 63) == 0 && (i + 256) < cols {
+            _mm_prefetch(dp.add(r0 + off + 64) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(dp.add(r1 + off + 64) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(dp.add(r2 + off + 64) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(dp.add(r3 + off + 64) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(dp.add(r4 + off + 64) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(dp.add(r5 + off + 64) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(dp.add(r6 + off + 64) as *const i8, _MM_HINT_T0);
+            _mm_prefetch(dp.add(r7 + off + 64) as *const i8, _MM_HINT_T0);
+        }
+
+        macro_rules! accum_row8 {
+            ($acc:ident, $row_off:expr) => {
+                let w = (dp.add($row_off + off) as *const u16).read_unaligned() as i32;
+                let s = _mm256_sllv_epi32(_mm256_set1_epi32(w), shifts_l);
+                let s_pos = _mm256_add_epi32(s, s);
+                let t = _mm256_blendv_ps(zero_ps, vx, _mm256_castsi256_ps(s_pos));
+                let t = _mm256_blendv_ps(t, vx_neg, _mm256_castsi256_ps(s));
+                $acc = _mm256_add_ps($acc, t);
+            };
+        }
+
+        accum_row8!(a0, r0);
+        accum_row8!(a1, r1);
+        accum_row8!(a2, r2);
+        accum_row8!(a3, r3);
+        accum_row8!(a4, r4);
+        accum_row8!(a5, r5);
+        accum_row8!(a6, r6);
+        accum_row8!(a7, r7);
+
+        i += 8;
+    }
+
+    let mut out = [
+        hsum256_ps(a0),
+        hsum256_ps(a1),
+        hsum256_ps(a2),
+        hsum256_ps(a3),
+        hsum256_ps(a4),
+        hsum256_ps(a5),
+        hsum256_ps(a6),
+        hsum256_ps(a7),
+    ];
+
+    // Bounds-safe scalar tail for remaining cols % 8
+    while i < cols {
+        let xv = *xp.add(i);
+        for k in 0..8 {
+            let idx = bases[k] + i;
+            match (*dp.add(idx >> 2) >> ((idx & 3) * 2)) & 3 {
+                1 => out[k] += xv,
+                2 => out[k] -= xv,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Track #40: Zero-allocation packed 2-bit ternary matvec into caller-provided output buffer.
+/// Uses 8-row register-blocked AVX2 (`packed_row8_dot_avx2`, 64 weights/iter) with 4-row/1-row
+/// SIMD + bounds-safe scalar tail handling, and avoids Rayon overhead on small L1/L2-resident matrices.
+pub fn packed_ternary_matvec_into(x: &[f32], packed: &PackedTernary, out: &mut [f32]) {
     let rows = packed.rows;
     let cols = packed.cols;
+    debug_assert_eq!(x.len(), cols);
+    debug_assert_eq!(out.len(), rows);
     let scale = packed.scale;
     let data = &packed.data;
-    let mut y = vec![0.0f32; rows];
 
     #[cfg(target_arch = "x86_64")]
     let use_avx2 = is_x86_feature_detected!("avx2");
     #[cfg(not(target_arch = "x86_64"))]
     let use_avx2 = false;
 
-    let compute_row = |o: usize| -> f32 {
-        let base = o * cols;
-        let dot = if use_avx2 {
+    let compute_block = |row_start: usize, y_block: &mut [f32]| {
+        let mut local_o = 0usize;
+        let len = y_block.len();
+        if use_avx2 {
             #[cfg(target_arch = "x86_64")]
-            unsafe { packed_row_dot_avx2(x, data, base, cols) }
-            #[cfg(not(target_arch = "x86_64"))]
-            0.0
-        } else {
+            unsafe {
+                while local_o + 8 <= len {
+                    let o0 = row_start + local_o;
+                    let bases = [
+                        o0 * cols,
+                        (o0 + 1) * cols,
+                        (o0 + 2) * cols,
+                        (o0 + 3) * cols,
+                        (o0 + 4) * cols,
+                        (o0 + 5) * cols,
+                        (o0 + 6) * cols,
+                        (o0 + 7) * cols,
+                    ];
+                    let dots = packed_row8_dot_avx2(x, data, bases, cols);
+                    for k in 0..8 {
+                        y_block[local_o + k] = dots[k] * scale;
+                    }
+                    local_o += 8;
+                }
+                while local_o + 4 <= len {
+                    let o0 = row_start + local_o;
+                    let (d0, d1, d2, d3) = packed_row4_dot_avx2(
+                        x,
+                        data,
+                        o0 * cols,
+                        (o0 + 1) * cols,
+                        (o0 + 2) * cols,
+                        (o0 + 3) * cols,
+                        cols,
+                    );
+                    y_block[local_o] = d0 * scale;
+                    y_block[local_o + 1] = d1 * scale;
+                    y_block[local_o + 2] = d2 * scale;
+                    y_block[local_o + 3] = d3 * scale;
+                    local_o += 4;
+                }
+                while local_o < len {
+                    let o0 = row_start + local_o;
+                    y_block[local_o] = packed_row_dot_avx2(x, data, o0 * cols, cols) * scale;
+                    local_o += 1;
+                }
+                return;
+            }
+        }
+        for (k, dst) in y_block.iter_mut().enumerate() {
+            let base = (row_start + k) * cols;
             let mut acc = 0.0f32;
             for i in 0..cols {
                 let idx = base + i;
@@ -372,20 +684,24 @@ pub fn packed_ternary_matvec(x: &[f32], packed: &PackedTernary) -> Vec<f32> {
                     _ => {}
                 }
             }
-            acc
-        };
-        dot * scale
+            *dst = acc * scale;
+        }
     };
 
-    if rows >= 64 {
-        y.par_iter_mut().enumerate().for_each(|(o, dst)| {
-            *dst = compute_row(o);
+    // Only pay Rayon fork-join overhead when total work exceeds L1/L2 single-thread sweet spot
+    if rows >= 128 && rows * cols >= 65536 {
+        out.par_chunks_mut(64).enumerate().for_each(|(c_idx, y_block)| {
+            compute_block(c_idx * 64, y_block);
         });
     } else {
-        for o in 0..rows {
-            y[o] = compute_row(o);
-        }
+        compute_block(0, out);
     }
+}
+
+/// Direct packed 2-bit ternary matvec for ultra-fast CPU inference (8-row AVX2 + adaptive Rayon, zero float multiplies).
+pub fn packed_ternary_matvec(x: &[f32], packed: &PackedTernary) -> Vec<f32> {
+    let mut y = vec![0.0f32; packed.rows];
+    packed_ternary_matvec_into(x, packed, &mut y);
     y
 }
 
@@ -579,8 +895,8 @@ mod tests {
     #[test]
     fn test_simd_tail_and_unaligned_safety() {
         let mut rng = Rng::from_seed(1337);
-        let cols_list = [1usize, 3, 7, 13, 67];
-        let rows_list = [1usize, 3, 5, 17, 65];
+        let cols_list = [1usize, 3, 7, 8, 12, 13, 64, 67];
+        let rows_list = [1usize, 3, 5, 8, 9, 17, 65];
         let seq_lens = [1usize, 3, 9];
 
         for &cols in &cols_list {
@@ -614,6 +930,9 @@ mod tests {
                     for t in 0..seq_len {
                         let x_row = &x[t * cols..(t + 1) * cols];
                         let y_packed = packed_ternary_matvec(x_row, &packed);
+                        let mut y_packed_into = vec![999.0f32; rows];
+                        packed_ternary_matvec_into(x_row, &packed, &mut y_packed_into);
+                        assert_eq!(y_packed, y_packed_into);
                         let y_ref_row = &y_ref[t * rows..(t + 1) * rows];
                         let max_p_diff = y_ref_row
                             .iter()
@@ -687,6 +1006,28 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_packed_ternary5_all_243_states_and_non_mult5() {
+        // Exhaustive check of all 243 5-trit combinations
+        let mut all_q = Vec::with_capacity(243 * 5);
+        for code in 0..243u16 {
+            let mut r = code;
+            for _ in 0..5 {
+                let d = r % 3;
+                r /= 3;
+                all_q.push(match d { 0 => -1i8, 1 => 0i8, _ => 1i8 });
+            }
+        }
+        let p5 = PackedTernary5::pack(&all_q, 243, 5, 0.25);
+        assert_eq!(p5.unpack(), all_q);
+        // Non-multiple-of-5 lengths
+        for len in [1usize, 2, 3, 4, 6, 13, 67] {
+            let q: Vec<i8> = (0..len).map(|i| match i % 3 { 0 => -1, 1 => 0, _ => 1 }).collect();
+            let p = PackedTernary5::pack(&q, 1, len, 0.5);
+            assert_eq!(p.unpack(), q);
         }
     }
 }

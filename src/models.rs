@@ -1,8 +1,9 @@
 use crate::benchmark::VOCAB_SIZE;
 use crate::kernels::PackedTernary;
 use crate::layers::{
-    AttnCache, BitLinear, CausalAttention, CausalTernaryConv1d, FfnCache, MoeCache, RMSNorm,
-    ReLU2FFN, SparseMoE, TalsgCache, TalsgGate,
+    AttnCache, BirkhoffMHC2, BirkhoffMHC2Cache, BitLinear, CausalAttention, CausalTernaryConv1d,
+    FfnCache, Mamba2Cache, MoeCache, RMSNorm, ReLU2FFN, SparseMoE, SwiGLUCache, TalsgCache,
+    TalsgGate, TernaryMamba2SSD, TernarySwiGLUFFN,
 };
 use crate::optim::{adamw_step, apply_dead_zone_revival, muon_step_2d, OptimKind, ParamState};
 use crate::rng::Rng;
@@ -19,6 +20,10 @@ pub enum ArchKind {
     SparseMoEBitNetLarge,
     TernaryWaveLoopSlim,
     BaselineBitNetSlim,
+    TernaryMamba2,
+    TernaryApexV4,
+    ApexMHC,
+    ApexSSM3to1,
 }
 
 impl ArchKind {
@@ -34,6 +39,10 @@ impl ArchKind {
             ArchKind::SparseMoEBitNetLarge => "SparseMoEBitNetLarge",
             ArchKind::TernaryWaveLoopSlim => "TernaryWaveLoopSlim",
             ArchKind::BaselineBitNetSlim => "BaselineBitNetSlim",
+            ArchKind::TernaryMamba2 => "TernaryMamba2",
+            ArchKind::TernaryApexV4 => "TernaryApexV4",
+            ArchKind::ApexMHC => "ApexMHC",
+            ArchKind::ApexSSM3to1 => "ApexSSM3to1",
         }
     }
 
@@ -49,6 +58,10 @@ impl ArchKind {
             "SparseMoEBitNetLarge" => Some(ArchKind::SparseMoEBitNetLarge),
             "TernaryWaveLoopSlim" => Some(ArchKind::TernaryWaveLoopSlim),
             "BaselineBitNetSlim" => Some(ArchKind::BaselineBitNetSlim),
+            "TernaryMamba2" => Some(ArchKind::TernaryMamba2),
+            "TernaryApexV4" => Some(ArchKind::TernaryApexV4),
+            "ApexMHC" => Some(ArchKind::ApexMHC),
+            "ApexSSM3to1" => Some(ArchKind::ApexSSM3to1),
             _ => None,
         }
     }
@@ -69,24 +82,34 @@ impl ArchKind {
 #[derive(Clone, Debug)]
 pub struct TransformerBlock {
     pub norm1: RMSNorm,
-    pub attn: CausalAttention,
+    pub attn: Option<CausalAttention>,
+    pub mamba2: Option<TernaryMamba2SSD>,
     pub conv: Option<CausalTernaryConv1d>,
+    pub post_norm1: Option<RMSNorm>,
     pub norm2: RMSNorm,
     pub ffn: Option<ReLU2FFN>,
+    pub swiglu: Option<TernarySwiGLUFFN>,
     pub moe: Option<SparseMoE>,
+    pub post_norm2: Option<RMSNorm>,
 }
 
 pub struct BlockCache {
     pub x_in: Vec<f32>,
     pub n1_out: Vec<f32>,
     pub n1_ir: Vec<f32>,
-    pub attn_cache: AttnCache,
+    pub attn_cache: Option<AttnCache>,
+    pub mamba2_cache: Option<Mamba2Cache>,
     pub conv_q: Option<(Vec<i8>, f32)>,
     pub h_mid: Vec<f32>,
     pub n2_out: Vec<f32>,
+    pub sub1_pre_pn: Vec<f32>,
+    pub pn1_ir: Vec<f32>,
     pub n2_ir: Vec<f32>,
     pub ffn_cache: Option<FfnCache>,
+    pub swiglu_cache: Option<SwiGLUCache>,
     pub moe_cache: Option<MoeCache>,
+    pub sub2_pre_pn: Vec<f32>,
+    pub pn2_ir: Vec<f32>,
 }
 
 impl TransformerBlock {
@@ -100,34 +123,115 @@ impl TransformerBlock {
     ) -> Self {
         Self {
             norm1: RMSNorm::new(d_model),
-            attn: CausalAttention::new(d_model, n_heads, rng),
+            attn: Some(CausalAttention::new(d_model, n_heads, rng)),
+            mamba2: None,
             conv: if use_conv {
                 Some(CausalTernaryConv1d::new(d_model, 4, rng))
             } else {
                 None
             },
+            post_norm1: None,
             norm2: RMSNorm::new(d_model),
             ffn: if !use_moe {
                 Some(ReLU2FFN::new(d_model, d_ff, rng))
             } else {
                 None
             },
+            swiglu: None,
             moe: if use_moe {
                 Some(SparseMoE::new(d_model, d_ff, 4, rng))
             } else {
                 None
             },
+            post_norm2: None,
+        }
+    }
+
+
+    pub fn new_apex_v4(
+        d_model: usize,
+        d_inner: usize,
+        n_heads: usize,
+        d_state: usize,
+        _k_size: usize,
+        d_ff_swiglu: usize,
+        rng: &mut Rng,
+    ) -> Self {
+        Self {
+            norm1: RMSNorm::new(d_model),
+            attn: None,
+            mamba2: Some(TernaryMamba2SSD::new(d_model, d_inner, n_heads, d_state, rng)),
+            conv: None,
+            post_norm1: Some(RMSNorm::new(d_model)),
+            norm2: RMSNorm::new(d_model),
+            ffn: None,
+            swiglu: Some(TernarySwiGLUFFN::new(d_model, d_ff_swiglu, rng)),
+            moe: None,
+            post_norm2: Some(RMSNorm::new(d_model)),
+        }
+    }
+
+
+    pub fn new_apex_attn_conv(
+        d_model: usize,
+        n_heads: usize,
+        k_size: usize,
+        d_ff_swiglu: usize,
+        rng: &mut Rng,
+    ) -> Self {
+        Self {
+            norm1: RMSNorm::new(d_model),
+            attn: Some(CausalAttention::new(d_model, n_heads, rng)),
+            mamba2: None,
+            conv: Some(CausalTernaryConv1d::new(d_model, k_size, rng)),
+            post_norm1: Some(RMSNorm::new(d_model)),
+            norm2: RMSNorm::new(d_model),
+            ffn: None,
+            swiglu: Some(TernarySwiGLUFFN::new(d_model, d_ff_swiglu, rng)),
+            moe: None,
+            post_norm2: Some(RMSNorm::new(d_model)),
+        }
+    }
+
+    pub fn new_mamba2(
+        d_model: usize,
+        d_inner: usize,
+        n_heads: usize,
+        d_state: usize,
+        d_ff: usize,
+        rng: &mut Rng,
+    ) -> Self {
+        Self {
+            norm1: RMSNorm::new(d_model),
+            attn: None,
+            mamba2: Some(TernaryMamba2SSD::new(d_model, d_inner, n_heads, d_state, rng)),
+            conv: None,
+            post_norm1: None,
+            norm2: RMSNorm::new(d_model),
+            ffn: Some(ReLU2FFN::new(d_model, d_ff, rng)),
+            swiglu: None,
+            moe: None,
+            post_norm2: None,
         }
     }
 
     pub fn param_count(&self) -> usize {
-        let mut c = self.norm1.dim + self.attn.param_count() + self.norm2.dim;
+        let mut c = self.norm1.dim + self.norm2.dim;
+        if let Some(ref attn) = self.attn {
+            c += attn.param_count();
+        }
+        if let Some(ref m2) = self.mamba2 {
+            c += m2.param_count();
+        }
         if let Some(ref cv) = self.conv {
             c += cv.param_count();
         }
+        if let Some(ref pn1) = self.post_norm1 { c += pn1.dim; }
         if let Some(ref f) = self.ffn {
             c += f.param_count();
         }
+        if let Some(ref sw) = self.swiglu { c += sw.param_count(); }
+        if let Some(ref pn2) = self.post_norm2 { c += pn2.dim; }
         if let Some(ref m) = self.moe {
             c += m.param_count();
         }
@@ -136,25 +240,40 @@ impl TransformerBlock {
 
     pub fn zero_grad(&mut self) {
         self.norm1.zero_grad();
-        self.attn.zero_grad();
+        if let Some(ref mut attn) = self.attn {
+            attn.zero_grad();
+        }
+        if let Some(ref mut m2) = self.mamba2 {
+            m2.zero_grad();
+        }
         if let Some(ref mut cv) = self.conv {
             cv.zero_grad();
         }
         self.norm2.zero_grad();
+        if let Some(ref mut pn1) = self.post_norm1 { pn1.zero_grad(); }
         if let Some(ref mut f) = self.ffn {
             f.zero_grad();
         }
+        if let Some(ref mut sw) = self.swiglu { sw.zero_grad(); }
+        if let Some(ref mut pn2) = self.post_norm2 { pn2.zero_grad(); }
         if let Some(ref mut m) = self.moe {
             m.zero_grad();
         }
     }
 
-    /// Computes block delta: delta(x) = Attn(+Conv)(norm1(x)) + FFN/MoE(norm2(x + Attn(+Conv)))
+    /// Computes block delta: delta(x) = Mixer(+Conv)(norm1(x)) + FFN/MoE(norm2(x + Mixer(+Conv)))
     /// Returns (output_delta, cache) so caller can apply either standard residual or TALSG gate!
     pub fn forward_delta(&self, x: &[f32], seq_len: usize) -> (Vec<f32>, BlockCache) {
         let (n1_out, n1_ir) = self.norm1.forward(x, seq_len);
-        let (attn_out, attn_cache) = self.attn.forward(&n1_out, seq_len);
-        let mut sub1 = attn_out;
+        let (mut sub1, attn_cache, mamba2_cache) = if let Some(ref attn) = self.attn {
+            let (ao, ac) = attn.forward(&n1_out, seq_len);
+            (ao, Some(ac), None)
+        } else if let Some(ref m2) = self.mamba2 {
+            let (mo, mc) = m2.forward(&n1_out, seq_len);
+            (mo, None, Some(mc))
+        } else {
+            unreachable!()
+        };
         let conv_q = if let Some(ref cv) = self.conv {
             let (cv_out, q, sc) = cv.forward(&n1_out, seq_len);
             for i in 0..sub1.len() {
@@ -165,25 +284,42 @@ impl TransformerBlock {
             None
         };
 
+        let (sub1_final, sub1_pre_pn, pn1_ir) = if let Some(ref pn1) = self.post_norm1 {
+            let (y, ir) = pn1.forward(&sub1, seq_len);
+            (y, sub1, ir)
+        } else {
+            (sub1, Vec::new(), Vec::new())
+        };
+
         let mut h_mid = vec![0.0f32; x.len()];
         for i in 0..x.len() {
-            h_mid[i] = x[i] + sub1[i];
+            h_mid[i] = x[i] + sub1_final[i];
         }
 
         let (n2_out, n2_ir) = self.norm2.forward(&h_mid, seq_len);
-        let (sub2, ffn_cache, moe_cache) = if let Some(ref f) = self.ffn {
+        let (sub2_raw, ffn_cache, swiglu_cache, moe_cache) = if let Some(ref f) = self.ffn {
             let (fo, fc) = f.forward(&n2_out, seq_len);
-            (fo, Some(fc), None)
+            (fo, Some(fc), None, None)
+        } else if let Some(ref sw) = self.swiglu {
+            let (so, sc) = sw.forward(&n2_out, seq_len);
+            (so, None, Some(sc), None)
         } else if let Some(ref m) = self.moe {
             let (mo, mc) = m.forward(&n2_out, seq_len);
-            (mo, None, Some(mc))
+            (mo, None, None, Some(mc))
         } else {
             unreachable!()
         };
 
+        let (sub2_final, sub2_pre_pn, pn2_ir) = if let Some(ref pn2) = self.post_norm2 {
+            let (y, ir) = pn2.forward(&sub2_raw, seq_len);
+            (y, sub2_raw, ir)
+        } else {
+            (sub2_raw, Vec::new(), Vec::new())
+        };
+
         let mut delta = vec![0.0f32; x.len()];
         for i in 0..x.len() {
-            delta[i] = sub1[i] + sub2[i];
+            delta[i] = sub1_final[i] + sub2_final[i];
         }
 
         (
@@ -193,34 +329,59 @@ impl TransformerBlock {
                 n1_out,
                 n1_ir,
                 attn_cache,
+                mamba2_cache,
                 conv_q,
+                sub1_pre_pn,
+                pn1_ir,
                 h_mid,
                 n2_out,
                 n2_ir,
                 ffn_cache,
+                swiglu_cache,
                 moe_cache,
+                sub2_pre_pn,
+                pn2_ir,
             },
         )
     }
 
     pub fn backward_delta(&mut self, d_delta: &[f32], cache: &BlockCache, seq_len: usize) -> Vec<f32> {
         // delta = sub1 + sub2, h_mid = x + sub1, sub2 = ffn(norm2(h_mid))
+        let dsub2_raw = if let Some(ref mut pn2) = self.post_norm2 {
+            pn2.backward(&cache.sub2_pre_pn, &cache.pn2_ir, d_delta, seq_len)
+        } else {
+            d_delta.to_vec()
+        };
+
         let dn2 = if let (Some(ref mut f), Some(ref fc)) = (&mut self.ffn, &cache.ffn_cache) {
-            f.backward(d_delta, fc, seq_len)
+            f.backward(&dsub2_raw, fc, seq_len)
+        } else if let (Some(ref mut sw), Some(ref sc)) = (&mut self.swiglu, &cache.swiglu_cache) {
+            sw.backward(&dsub2_raw, sc, seq_len)
         } else if let (Some(ref mut m), Some(ref mc)) = (&mut self.moe, &cache.moe_cache) {
-            m.backward(d_delta, mc, seq_len)
+            m.backward(&dsub2_raw, mc, seq_len)
         } else {
             unreachable!()
         };
 
         let dh_mid = self.norm2.backward(&cache.h_mid, &cache.n2_ir, &dn2, seq_len);
 
-        let mut dsub1 = vec![0.0f32; d_delta.len()];
-        for i in 0..dsub1.len() {
-            dsub1[i] = d_delta[i] + dh_mid[i];
+        let mut dsub1_final = vec![0.0f32; d_delta.len()];
+        for i in 0..dsub1_final.len() {
+            dsub1_final[i] = d_delta[i] + dh_mid[i];
         }
+        let dsub1 = if let Some(ref mut pn1) = self.post_norm1 {
+            pn1.backward(&cache.sub1_pre_pn, &cache.pn1_ir, &dsub1_final, seq_len)
+        } else {
+            dsub1_final
+        };
 
-        let mut dn1 = self.attn.backward(&dsub1, &cache.attn_cache, seq_len);
+        let mut dn1 = if let (Some(ref mut attn), Some(ref ac)) = (&mut self.attn, &cache.attn_cache) {
+            attn.backward(&dsub1, ac, seq_len)
+        } else if let (Some(ref mut m2), Some(ref mc)) = (&mut self.mamba2, &cache.mamba2_cache) {
+            m2.backward(&dsub1, mc, seq_len)
+        } else {
+            unreachable!()
+        };
         if let (Some(ref mut cv), Some((ref q, sc))) = (&mut self.conv, &cache.conv_q) {
             let dcv = cv.backward(&cache.n1_out, &dsub1, q, *sc, seq_len);
             for i in 0..dn1.len() {
@@ -249,6 +410,7 @@ pub struct TernaryModel {
     pub demb: Vec<f32>,
     pub blocks: Vec<TransformerBlock>,
     pub talsg_gates: Vec<TalsgGate>,
+    pub mhc_gates: Vec<BirkhoffMHC2>,
     /// Optional DualPath Specialist Bank (Original Innovation #3)
     pub spec_norm: Option<RMSNorm>,
     pub spec_bank: Option<ReLU2FFN>,
@@ -263,6 +425,7 @@ pub struct ForwardCache {
     pub h0: Vec<f32>,
     pub block_caches: Vec<BlockCache>,
     pub talsg_caches: Vec<TalsgCache>,
+    pub mhc_caches: Vec<BirkhoffMHC2Cache>,
     pub h_pre_spec: Vec<f32>,
     pub spec_n_out: Vec<f32>,
     pub spec_n_ir: Vec<f32>,
@@ -278,6 +441,18 @@ pub struct ForwardCache {
 impl TernaryModel {
     pub fn new(arch: ArchKind, seed: u64) -> Self {
         let mut rng = Rng::from_seed(seed);
+        if arch == ArchKind::TernaryMamba2 {
+            return Self::build_mamba2(arch, 160, 224, 4, 8, 3, 332, true, &mut rng);
+        }
+        if arch == ArchKind::TernaryApexV4 {
+            return Self::build_apex_v4(160, 224, 4, 8, 4, 3, 220, true, &mut rng);
+        }
+        if arch == ArchKind::ApexMHC {
+            return Self::build_apex_mhc(160, 224, 4, 8, 4, 3, 220, true, &mut rng);
+        }
+        if arch == ArchKind::ApexSSM3to1 {
+            return Self::build_apex_ssm3to1(160, 224, 4, 8, 4, 232, true, &mut rng);
+        }
         let (d_model, n_heads, n_blocks, n_loops, d_ff, use_conv, use_moe, use_talsg, use_dzr, spec_dff) =
             match arch {
                 ArchKind::BaselineBitNet => (256, 4, 4, 1, 640, false, false, false, false, 0),
@@ -290,6 +465,7 @@ impl TernaryModel {
                 ArchKind::SparseMoEBitNetLarge => (320, 5, 3, 1, 512, false, true, false, false, 0),
                 ArchKind::TernaryWaveLoopSlim => (224, 4, 1, 2, 1024, true, false, true, true, 0),
                 ArchKind::BaselineBitNetSlim => (192, 4, 2, 1, 488, false, false, false, false, 0),
+                ArchKind::TernaryMamba2 | ArchKind::TernaryApexV4 | ArchKind::ApexMHC | ArchKind::ApexSSM3to1 => unreachable!(),
             };
         Self::build_with_dims(
             arch, d_model, n_heads, n_blocks, n_loops, d_ff, use_conv, use_moe, use_talsg, use_dzr,
@@ -300,6 +476,18 @@ impl TernaryModel {
     /// Compact micro-config for ultra-fast finite-difference gradient unit testing
     pub fn new_tiny(arch: ArchKind, seed: u64) -> Self {
         let mut rng = Rng::from_seed(seed);
+        if arch == ArchKind::TernaryMamba2 {
+            return Self::build_mamba2(arch, 8, 12, 3, 4, 1, 12, false, &mut rng);
+        }
+        if arch == ArchKind::TernaryApexV4 {
+            return Self::build_apex_v4(8, 12, 3, 4, 4, 1, 8, false, &mut rng);
+        }
+        if arch == ArchKind::ApexMHC {
+            return Self::build_apex_mhc(8, 12, 3, 4, 4, 2, 8, false, &mut rng);
+        }
+        if arch == ArchKind::ApexSSM3to1 {
+            return Self::build_apex_ssm3to1(8, 12, 4, 4, 4, 8, false, &mut rng);
+        }
         let (use_conv, use_moe, use_talsg, n_loops, spec_dff) = match arch {
             ArchKind::BaselineBitNet => (false, false, false, 1, 0),
             ArchKind::LoopedBitNet => (false, false, false, 2, 0),
@@ -311,8 +499,171 @@ impl TernaryModel {
             ArchKind::SparseMoEBitNetLarge => (false, true, false, 1, 0),
             ArchKind::TernaryWaveLoopSlim => (true, false, true, 2, 0),
             ArchKind::BaselineBitNetSlim => (false, false, false, 1, 0),
+            ArchKind::TernaryMamba2 | ArchKind::TernaryApexV4 | ArchKind::ApexMHC | ArchKind::ApexSSM3to1 => unreachable!(),
         };
         Self::build_with_dims(arch, 8, 2, 1, n_loops, 12, use_conv, use_moe, use_talsg, false, spec_dff, &mut rng)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_apex_v4(
+        d_model: usize,
+        d_inner: usize,
+        n_heads: usize,
+        d_state: usize,
+        _k_size: usize,
+        n_blocks: usize,
+        d_ff_swiglu: usize,
+        use_dzr: bool,
+        rng: &mut Rng,
+    ) -> Self {
+        let emb_std = 0.05f32;
+        let emb: Vec<f32> = (0..VOCAB_SIZE * d_model)
+            .map(|_| rng.next_normal() * emb_std)
+            .collect();
+        let blocks = (0..n_blocks)
+            .map(|_| TransformerBlock::new_apex_v4(d_model, d_inner, n_heads, d_state, _k_size, d_ff_swiglu, rng))
+            .collect();
+        Self {
+            arch: ArchKind::TernaryApexV4,
+            d_model,
+            n_heads,
+            n_loops: 1,
+            use_dzr,
+            demb: vec![0.0; emb.len()],
+            emb,
+            blocks,
+            talsg_gates: Vec::new(),
+            mhc_gates: Vec::new(),
+            spec_norm: None,
+            spec_bank: None,
+            spec_gate: Vec::new(),
+            dspec_gate: Vec::new(),
+            final_norm: RMSNorm::new(d_model),
+            lm_head: BitLinear::new(d_model, VOCAB_SIZE, rng),
+        }
+    }
+
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_apex_mhc(
+        d_model: usize,
+        d_inner: usize,
+        n_heads: usize,
+        d_state: usize,
+        _k_size: usize,
+        n_blocks: usize,
+        d_ff_swiglu: usize,
+        use_dzr: bool,
+        rng: &mut Rng,
+    ) -> Self {
+        let emb_std = 0.05f32;
+        let emb: Vec<f32> = (0..VOCAB_SIZE * d_model)
+            .map(|_| rng.next_normal() * emb_std)
+            .collect();
+        let blocks = (0..n_blocks)
+            .map(|_| TransformerBlock::new_apex_v4(d_model, d_inner, n_heads, d_state, _k_size, d_ff_swiglu, rng))
+            .collect();
+        let mhc_gates = (0..n_blocks)
+            .map(|bi| BirkhoffMHC2::new(d_model, bi))
+            .collect();
+        Self {
+            arch: ArchKind::ApexMHC,
+            d_model,
+            n_heads,
+            n_loops: 1,
+            use_dzr,
+            demb: vec![0.0; emb.len()],
+            emb,
+            blocks,
+            talsg_gates: Vec::new(),
+            mhc_gates,
+            spec_norm: None,
+            spec_bank: None,
+            spec_gate: Vec::new(),
+            dspec_gate: Vec::new(),
+            final_norm: RMSNorm::new(d_model),
+            lm_head: BitLinear::new(d_model, VOCAB_SIZE, rng),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_apex_ssm3to1(
+        d_model: usize,
+        d_inner: usize,
+        n_heads: usize,
+        d_state: usize,
+        k_size: usize,
+        d_ff_swiglu: usize,
+        use_dzr: bool,
+        rng: &mut Rng,
+    ) -> Self {
+        let emb_std = 0.05f32;
+        let emb: Vec<f32> = (0..VOCAB_SIZE * d_model)
+            .map(|_| rng.next_normal() * emb_std)
+            .collect();
+        let blocks = vec![
+            TransformerBlock::new_apex_v4(d_model, d_inner, n_heads, d_state, k_size, d_ff_swiglu, rng),
+            TransformerBlock::new_apex_v4(d_model, d_inner, n_heads, d_state, k_size, d_ff_swiglu, rng),
+            TransformerBlock::new_apex_attn_conv(d_model, n_heads, k_size, d_ff_swiglu, rng),
+        ];
+        Self {
+            arch: ArchKind::ApexSSM3to1,
+            d_model,
+            n_heads,
+            n_loops: 1,
+            use_dzr,
+            demb: vec![0.0; emb.len()],
+            emb,
+            blocks,
+            talsg_gates: Vec::new(),
+            mhc_gates: Vec::new(),
+            spec_norm: None,
+            spec_bank: None,
+            spec_gate: Vec::new(),
+            dspec_gate: Vec::new(),
+            final_norm: RMSNorm::new(d_model),
+            lm_head: BitLinear::new(d_model, VOCAB_SIZE, rng),
+        }
+    }
+
+    fn build_mamba2(
+        arch: ArchKind,
+        d_model: usize,
+        d_inner: usize,
+        n_heads: usize,
+        d_state: usize,
+        n_blocks: usize,
+        d_ff: usize,
+        use_dzr: bool,
+        rng: &mut Rng,
+    ) -> Self {
+        let emb_std = 0.05f32;
+        let emb: Vec<f32> = (0..VOCAB_SIZE * d_model)
+            .map(|_| rng.next_normal() * emb_std)
+            .collect();
+        let blocks = (0..n_blocks)
+            .map(|_| TransformerBlock::new_mamba2(d_model, d_inner, n_heads, d_state, d_ff, rng))
+            .collect();
+        Self {
+            arch,
+            d_model,
+            n_heads,
+            n_loops: 1,
+            use_dzr,
+            demb: vec![0.0; emb.len()],
+            emb,
+            blocks,
+            talsg_gates: Vec::new(),
+            mhc_gates: Vec::new(),
+            spec_norm: None,
+            spec_bank: None,
+            spec_gate: Vec::new(),
+            dspec_gate: Vec::new(),
+            final_norm: RMSNorm::new(d_model),
+            lm_head: BitLinear::new(d_model, VOCAB_SIZE, rng),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -362,6 +713,7 @@ impl TernaryModel {
             emb,
             blocks,
             talsg_gates,
+            mhc_gates: Vec::new(),
             spec_norm,
             spec_bank,
             spec_gate,
@@ -377,6 +729,9 @@ impl TernaryModel {
             c += b.param_count();
         }
         for g in &self.talsg_gates {
+            c += g.param_count();
+        }
+        for g in &self.mhc_gates {
             c += g.param_count();
         }
         if let Some(ref sn) = self.spec_norm {
@@ -395,6 +750,9 @@ impl TernaryModel {
             b.zero_grad();
         }
         for g in &mut self.talsg_gates {
+            g.zero_grad();
+        }
+        for g in &mut self.mhc_gates {
             g.zero_grad();
         }
         if let Some(ref mut sn) = self.spec_norm {
@@ -420,8 +778,22 @@ impl TernaryModel {
 
         let mut block_caches = Vec::new();
         let mut talsg_caches = Vec::new();
+        let mut mhc_caches = Vec::new();
 
-        if self.n_loops > 1 && self.blocks.len() == 1 {
+        if !self.mhc_gates.is_empty() {
+            let mut h_a = h.clone();
+            let mut h_b = h;
+            for (idx, b) in self.blocks.iter().enumerate() {
+                let x_in = self.mhc_gates[idx].forward_pre(&h_a, &h_b, seq_len);
+                let (delta, bc) = b.forward_delta(&x_in, seq_len);
+                block_caches.push(bc);
+                let (ha_next, hb_next, mc) = self.mhc_gates[idx].forward_mix(&h_a, &h_b, &delta, seq_len);
+                mhc_caches.push(mc);
+                h_a = ha_next;
+                h_b = hb_next;
+            }
+            h = h_a.iter().zip(h_b.iter()).map(|(&a, &b)| 0.5 * (a + b)).collect();
+        } else if self.n_loops > 1 && self.blocks.len() == 1 {
             for step in 0..self.n_loops {
                 let (delta, bc) = self.blocks[0].forward_delta(&h, seq_len);
                 block_caches.push(bc);
@@ -472,6 +844,7 @@ impl TernaryModel {
                 h0,
                 block_caches,
                 talsg_caches,
+                mhc_caches,
                 h_pre_spec,
                 spec_n_out,
                 spec_n_ir,
@@ -515,7 +888,27 @@ impl TernaryModel {
         }
 
         let mut dh0_accum = vec![0.0f32; seq_len * self.d_model];
-        if self.n_loops > 1 && self.blocks.len() == 1 {
+        if !self.mhc_gates.is_empty() {
+            let mut dha: Vec<f32> = dh.iter().map(|&v| 0.5 * v).collect();
+            let mut dhb: Vec<f32> = dh.iter().map(|&v| 0.5 * v).collect();
+            for idx in (0..self.blocks.len()).rev() {
+                let (mut dha_prev, mut dhb_prev, d_delta) =
+                    self.mhc_gates[idx].backward_mix(&dha, &dhb, &cache.mhc_caches[idx], seq_len);
+                let dx_in = self.blocks[idx].backward_delta(&d_delta, &cache.block_caches[idx], seq_len);
+                self.mhc_gates[idx].backward_pre(
+                    &dx_in,
+                    &cache.mhc_caches[idx],
+                    seq_len,
+                    &mut dha_prev,
+                    &mut dhb_prev,
+                );
+                dha = dha_prev;
+                dhb = dhb_prev;
+            }
+            for i in 0..dh.len() {
+                dh[i] = dha[i] + dhb[i];
+            }
+        } else if self.n_loops > 1 && self.blocks.len() == 1 {
             for step in (0..self.n_loops).rev() {
                 if !self.talsg_gates.is_empty() {
                     let (dh_prev, dh0_step, ddelta) =
@@ -613,13 +1006,24 @@ impl TernaryModel {
     pub fn bitlinear_layers_mut(&mut self) -> Vec<(&'static str, &mut BitLinear)> {
         let mut out = Vec::new();
         for b in &mut self.blocks {
-            out.push(("attn.wq", &mut b.attn.wq));
-            out.push(("attn.wk", &mut b.attn.wk));
-            out.push(("attn.wv", &mut b.attn.wv));
-            out.push(("attn.wo", &mut b.attn.wo));
+            if let Some(ref mut attn) = b.attn {
+                out.push(("attn.wq", &mut attn.wq));
+                out.push(("attn.wk", &mut attn.wk));
+                out.push(("attn.wv", &mut attn.wv));
+                out.push(("attn.wo", &mut attn.wo));
+            }
+            if let Some(ref mut m2) = b.mamba2 {
+                out.push(("mamba2.in_proj", &mut m2.in_proj));
+                out.push(("mamba2.out_proj", &mut m2.out_proj));
+            }
             if let Some(ref mut f) = b.ffn {
                 out.push(("ffn.w_up", &mut f.w_up));
                 out.push(("ffn.w_down", &mut f.w_down));
+            }
+            if let Some(ref mut sw) = b.swiglu {
+                out.push(("swiglu.w_gate", &mut sw.w_gate));
+                out.push(("swiglu.w_up", &mut sw.w_up));
+                out.push(("swiglu.w_down", &mut sw.w_down));
             }
             if let Some(ref mut m) = b.moe {
                 for e in &mut m.experts {
@@ -639,13 +1043,24 @@ impl TernaryModel {
     pub fn pack_all_ternary(&self) -> Vec<PackedTernary> {
         let mut out = Vec::new();
         for b in &self.blocks {
-            out.push(b.attn.wq.pack());
-            out.push(b.attn.wk.pack());
-            out.push(b.attn.wv.pack());
-            out.push(b.attn.wo.pack());
+            if let Some(ref attn) = b.attn {
+                out.push(attn.wq.pack());
+                out.push(attn.wk.pack());
+                out.push(attn.wv.pack());
+                out.push(attn.wo.pack());
+            }
+            if let Some(ref m2) = b.mamba2 {
+                out.push(m2.in_proj.pack());
+                out.push(m2.out_proj.pack());
+            }
             if let Some(ref f) = b.ffn {
                 out.push(f.w_up.pack());
                 out.push(f.w_down.pack());
+            }
+            if let Some(ref sw) = b.swiglu {
+                out.push(sw.w_gate.pack());
+                out.push(sw.w_up.pack());
+                out.push(sw.w_down.pack());
             }
             if let Some(ref m) = b.moe {
                 for e in &m.experts {
@@ -726,18 +1141,36 @@ impl ModelOptimizer {
         states.push(ParamState::new(model.emb.len()));
         for b in &model.blocks {
             states.push(ParamState::new(b.norm1.g.len()));
-            states.push(ParamState::new(b.attn.wq.w.len()));
-            states.push(ParamState::new(b.attn.wk.w.len()));
-            states.push(ParamState::new(b.attn.wv.w.len()));
-            states.push(ParamState::new(b.attn.wo.w.len()));
+            if let Some(ref attn) = b.attn {
+                states.push(ParamState::new(attn.wq.w.len()));
+                states.push(ParamState::new(attn.wk.w.len()));
+                states.push(ParamState::new(attn.wv.w.len()));
+                states.push(ParamState::new(attn.wo.w.len()));
+            }
+            if let Some(ref m2) = b.mamba2 {
+                states.push(ParamState::new(m2.in_proj.w.len()));
+                states.push(ParamState::new(m2.conv.w.len()));
+                states.push(ParamState::new(m2.a_log.len()));
+                states.push(ParamState::new(m2.dt_bias.len()));
+                states.push(ParamState::new(m2.d_skip.len()));
+                states.push(ParamState::new(m2.out_norm.g.len()));
+                states.push(ParamState::new(m2.out_proj.w.len()));
+            }
             if let Some(ref cv) = b.conv {
                 states.push(ParamState::new(cv.w.len()));
             }
+            if let Some(ref pn1) = b.post_norm1 { states.push(ParamState::new(pn1.g.len())); }
             states.push(ParamState::new(b.norm2.g.len()));
             if let Some(ref f) = b.ffn {
                 states.push(ParamState::new(f.w_up.w.len()));
                 states.push(ParamState::new(f.w_down.w.len()));
             }
+            if let Some(ref sw) = b.swiglu {
+                states.push(ParamState::new(sw.w_gate.w.len()));
+                states.push(ParamState::new(sw.w_up.w.len()));
+                states.push(ParamState::new(sw.w_down.w.len()));
+            }
+            if let Some(ref pn2) = b.post_norm2 { states.push(ParamState::new(pn2.g.len())); }
             if let Some(ref m) = b.moe {
                 states.push(ParamState::new(m.router_w.len()));
                 for e in &m.experts {
@@ -750,6 +1183,11 @@ impl ModelOptimizer {
             states.push(ParamState::new(g.u.len()));
             states.push(ParamState::new(g.v.len()));
             states.push(ParamState::new(g.alpha.len()));
+        }
+        for g in &model.mhc_gates {
+            states.push(ParamState::new(g.res_logit.len()));
+            states.push(ParamState::new(g.pre_logit.len()));
+            states.push(ParamState::new(g.post_logit.len()));
         }
         if let Some(ref sn) = model.spec_norm {
             states.push(ParamState::new(sn.g.len()));
@@ -775,18 +1213,36 @@ impl ModelOptimizer {
         norm2 += model.demb.iter().map(|v| v * v).sum::<f32>();
         for b in &model.blocks {
             norm2 += b.norm1.dg.iter().map(|v| v * v).sum::<f32>();
-            norm2 += b.attn.wq.dw.iter().map(|v| v * v).sum::<f32>();
-            norm2 += b.attn.wk.dw.iter().map(|v| v * v).sum::<f32>();
-            norm2 += b.attn.wv.dw.iter().map(|v| v * v).sum::<f32>();
-            norm2 += b.attn.wo.dw.iter().map(|v| v * v).sum::<f32>();
+            if let Some(ref attn) = b.attn {
+                norm2 += attn.wq.dw.iter().map(|v| v * v).sum::<f32>();
+                norm2 += attn.wk.dw.iter().map(|v| v * v).sum::<f32>();
+                norm2 += attn.wv.dw.iter().map(|v| v * v).sum::<f32>();
+                norm2 += attn.wo.dw.iter().map(|v| v * v).sum::<f32>();
+            }
+            if let Some(ref m2) = b.mamba2 {
+                norm2 += m2.in_proj.dw.iter().map(|v| v * v).sum::<f32>();
+                norm2 += m2.conv.dw.iter().map(|v| v * v).sum::<f32>();
+                norm2 += m2.da_log.iter().map(|v| v * v).sum::<f32>();
+                norm2 += m2.ddt_bias.iter().map(|v| v * v).sum::<f32>();
+                norm2 += m2.dd_skip.iter().map(|v| v * v).sum::<f32>();
+                norm2 += m2.out_norm.dg.iter().map(|v| v * v).sum::<f32>();
+                norm2 += m2.out_proj.dw.iter().map(|v| v * v).sum::<f32>();
+            }
             if let Some(ref cv) = b.conv {
                 norm2 += cv.dw.iter().map(|v| v * v).sum::<f32>();
             }
+            if let Some(ref pn1) = b.post_norm1 { norm2 += pn1.dg.iter().map(|v| v * v).sum::<f32>(); }
             norm2 += b.norm2.dg.iter().map(|v| v * v).sum::<f32>();
             if let Some(ref f) = b.ffn {
                 norm2 += f.w_up.dw.iter().map(|v| v * v).sum::<f32>();
                 norm2 += f.w_down.dw.iter().map(|v| v * v).sum::<f32>();
             }
+            if let Some(ref sw) = b.swiglu {
+                norm2 += sw.w_gate.dw.iter().map(|v| v * v).sum::<f32>();
+                norm2 += sw.w_up.dw.iter().map(|v| v * v).sum::<f32>();
+                norm2 += sw.w_down.dw.iter().map(|v| v * v).sum::<f32>();
+            }
+            if let Some(ref pn2) = b.post_norm2 { norm2 += pn2.dg.iter().map(|v| v * v).sum::<f32>(); }
             if let Some(ref m) = b.moe {
                 norm2 += m.router_dw.iter().map(|v| v * v).sum::<f32>();
                 for e in &m.experts {
@@ -799,6 +1255,11 @@ impl ModelOptimizer {
             norm2 += g.du.iter().map(|v| v * v).sum::<f32>();
             norm2 += g.dv.iter().map(|v| v * v).sum::<f32>();
             norm2 += g.dalpha.iter().map(|v| v * v).sum::<f32>();
+        }
+        for g in &model.mhc_gates {
+            norm2 += g.dres_logit.iter().map(|v| v * v).sum::<f32>();
+            norm2 += g.dpre_logit.iter().map(|v| v * v).sum::<f32>();
+            norm2 += g.dpost_logit.iter().map(|v| v * v).sum::<f32>();
         }
         if let Some(ref sn) = model.spec_norm {
             norm2 += sn.dg.iter().map(|v| v * v).sum::<f32>();
@@ -846,12 +1307,27 @@ impl ModelOptimizer {
         for b in &mut model.blocks {
             adamw_step(&mut b.norm1.g, &b.norm1.dg, None, &mut self.states[idx], lr, 0.0, st, gs);
             idx += 1;
-            step_2d(&mut b.attn.wq, &mut self.states[idx]); idx += 1;
-            step_2d(&mut b.attn.wk, &mut self.states[idx]); idx += 1;
-            step_2d(&mut b.attn.wv, &mut self.states[idx]); idx += 1;
-            step_2d(&mut b.attn.wo, &mut self.states[idx]); idx += 1;
+            if let Some(ref mut attn) = b.attn {
+                step_2d(&mut attn.wq, &mut self.states[idx]); idx += 1;
+                step_2d(&mut attn.wk, &mut self.states[idx]); idx += 1;
+                step_2d(&mut attn.wv, &mut self.states[idx]); idx += 1;
+                step_2d(&mut attn.wo, &mut self.states[idx]); idx += 1;
+            }
+            if let Some(ref mut m2) = b.mamba2 {
+                step_2d(&mut m2.in_proj, &mut self.states[idx]); idx += 1;
+                adamw_step(&mut m2.conv.w, &m2.conv.dw, Some(&m2.conv.locked), &mut self.states[idx], lr, wd, st, gs); idx += 1;
+                adamw_step(&mut m2.a_log, &m2.da_log, None, &mut self.states[idx], lr, 0.0, st, gs); idx += 1;
+                adamw_step(&mut m2.dt_bias, &m2.ddt_bias, None, &mut self.states[idx], lr, 0.0, st, gs); idx += 1;
+                adamw_step(&mut m2.d_skip, &m2.dd_skip, None, &mut self.states[idx], lr, 0.0, st, gs); idx += 1;
+                adamw_step(&mut m2.out_norm.g, &m2.out_norm.dg, None, &mut self.states[idx], lr, 0.0, st, gs); idx += 1;
+                step_2d(&mut m2.out_proj, &mut self.states[idx]); idx += 1;
+            }
             if let Some(ref mut cv) = b.conv {
                 adamw_step(&mut cv.w, &cv.dw, Some(&cv.locked), &mut self.states[idx], lr, wd, st, gs);
+                idx += 1;
+            }
+            if let Some(ref mut pn1) = b.post_norm1 {
+                adamw_step(&mut pn1.g, &pn1.dg, None, &mut self.states[idx], lr, 0.0, st, gs);
                 idx += 1;
             }
             adamw_step(&mut b.norm2.g, &b.norm2.dg, None, &mut self.states[idx], lr, 0.0, st, gs);
@@ -870,6 +1346,25 @@ impl ModelOptimizer {
                     );
                 }
             }
+            if let Some(ref mut sw) = b.swiglu {
+                step_2d(&mut sw.w_gate, &mut self.states[idx]); idx += 1;
+                step_2d(&mut sw.w_up, &mut self.states[idx]); idx += 1;
+                step_2d(&mut sw.w_down, &mut self.states[idx]); idx += 1;
+                if model.use_dzr && st % 10 == 0 {
+                    revived_total += apply_dead_zone_revival(
+                        &mut sw.w_gate.w,
+                        &sw.w_gate.dw,
+                        &sw.w_gate.locked,
+                        &sw.neuron_active_ema,
+                        sw.d_model,
+                        0.35,
+                    );
+                }
+            }
+            if let Some(ref mut pn2) = b.post_norm2 {
+                adamw_step(&mut pn2.g, &pn2.dg, None, &mut self.states[idx], lr, 0.0, st, gs);
+                idx += 1;
+            }
             if let Some(ref mut m) = b.moe {
                 adamw_step(&mut m.router_w, &m.router_dw, None, &mut self.states[idx], lr, 0.0, st, gs);
                 idx += 1;
@@ -883,6 +1378,11 @@ impl ModelOptimizer {
             adamw_step(&mut g.u, &g.du, None, &mut self.states[idx], lr * 1.5, 0.0, st, gs); idx += 1;
             adamw_step(&mut g.v, &g.dv, None, &mut self.states[idx], lr * 1.5, 0.0, st, gs); idx += 1;
             adamw_step(&mut g.alpha, &g.dalpha, None, &mut self.states[idx], lr * 1.5, 0.0, st, gs); idx += 1;
+        }
+        for g in &mut model.mhc_gates {
+            adamw_step(&mut g.res_logit, &g.dres_logit, None, &mut self.states[idx], lr, 0.0, st, gs); idx += 1;
+            adamw_step(&mut g.pre_logit, &g.dpre_logit, None, &mut self.states[idx], lr, 0.0, st, gs); idx += 1;
+            adamw_step(&mut g.post_logit, &g.dpost_logit, None, &mut self.states[idx], lr, 0.0, st, gs); idx += 1;
         }
         if let Some(ref mut sn) = model.spec_norm {
             adamw_step(&mut sn.g, &sn.dg, None, &mut self.states[idx], lr, 0.0, st, gs); idx += 1;
@@ -978,5 +1478,207 @@ mod tests {
             println!("End-to-end {:22} emb grad rel_l2 = {:.2e}", arch.name(), err);
             assert!(err < 1e-4, "End-to-end {} rel_l2 = {:.2e}", arch.name(), err);
         }
+    }
+
+    #[test]
+    fn test_ternary_mamba2_param_budget_and_end_to_end_grad() {
+        let m_full = TernaryModel::new(ArchKind::TernaryMamba2, 7);
+        let p = m_full.param_count();
+        let target = 719_712usize;
+        let lo = (target as f64 * 0.95) as usize;
+        let hi = (target as f64 * 1.05) as usize;
+        println!("TernaryMamba2 param count = {} (target ~{}, range [{}, {}])", p, target, lo, hi);
+        assert!(p >= lo && p <= hi, "TernaryMamba2 params {} outside +/-5% of {}", p, target);
+
+        let tokens = vec![1usize, 65, 66, 67, 68];
+        let targets = vec![65usize, 66, 67, 68, 2];
+        let eps = 2e-3f32;
+        let mut m = TernaryModel::new_tiny(ArchKind::TernaryMamba2, 99);
+        for v in &mut m.emb { *v *= 5.0; }
+        m.zero_grad();
+        let (logits, cache) = m.forward(&tokens);
+        let (_, dlogits, _) = TernaryModel::loss_and_grad(&logits, &targets, 0);
+        m.backward(&dlogits, &cache);
+
+        let mut ana = Vec::new();
+        let mut num = Vec::new();
+        for &tok in &[1usize, 65, 67] {
+            for d in 0..m.d_model {
+                let idx = tok * m.d_model + d;
+                let orig = m.emb[idx];
+                let ep = orig + eps;
+                let em = orig - eps;
+                let h = (ep as f64) - (em as f64);
+                m.emb[idx] = ep;
+                let (lp_log, _) = m.forward(&tokens);
+                let lp = ce_loss_f64(&lp_log, &targets);
+                m.emb[idx] = em;
+                let (lm_log, _) = m.forward(&tokens);
+                let lm = ce_loss_f64(&lm_log, &targets);
+                m.emb[idx] = orig;
+                ana.push(m.demb[idx]);
+                num.push(((lp - lm) / h) as f32);
+            }
+        }
+        let err = vec_rel_l2(&ana, &num);
+        println!("End-to-end TernaryMamba2 emb grad rel_l2 = {:.2e}", err);
+        assert!(err < 1e-4, "End-to-end TernaryMamba2 rel_l2 = {:.2e}", err);
+    }
+
+    #[test]
+    fn test_ternary_apex_v4_param_budget_and_end_to_end_grad() {
+        let m_full = TernaryModel::new(ArchKind::TernaryApexV4, 7);
+        let p = m_full.param_count();
+        println!("TernaryApexV4 param count = {} (target ~720K)", p);
+        assert!(p >= 683_000 && p <= 756_000, "TernaryApexV4 params {} out of budget", p);
+
+        let tokens = vec![1usize, 65, 66, 67, 68];
+        let targets = vec![65usize, 66, 67, 68, 2];
+        let eps = 2e-3f32;
+        let mut m = TernaryModel::new_tiny(ArchKind::TernaryApexV4, 99);
+        for v in &mut m.emb { *v *= 5.0; }
+        m.zero_grad();
+        let (logits, cache) = m.forward(&tokens);
+        let (_, dlogits, _) = TernaryModel::loss_and_grad(&logits, &targets, 0);
+        m.backward(&dlogits, &cache);
+        let mut ana = Vec::new();
+        let mut num = Vec::new();
+        for &tok in &[1usize, 65, 67] {
+            for d in 0..m.d_model {
+                let idx = tok * m.d_model + d;
+                let orig = m.emb[idx];
+                let (ep, em) = (orig + eps, orig - eps);
+                let h = (ep as f64) - (em as f64);
+                m.emb[idx] = ep;
+                let lp = ce_loss_f64(&m.forward(&tokens).0, &targets);
+                m.emb[idx] = em;
+                let lm = ce_loss_f64(&m.forward(&tokens).0, &targets);
+                m.emb[idx] = orig;
+                ana.push(m.demb[idx]);
+                num.push(((lp - lm) / h) as f32);
+            }
+        }
+        let err = vec_rel_l2(&ana, &num);
+        println!("End-to-end TernaryApexV4 emb grad rel_l2 = {:.2e}", err);
+        assert!(err < 1e-4, "TernaryApexV4 emb grad rel_l2 = {:.2e}", err);
+    }
+
+    #[test]
+    fn test_apex_mhc_param_budget_and_end_to_end_grad() {
+        let m_full = TernaryModel::new(ArchKind::ApexMHC, 7);
+        let p = m_full.param_count();
+        let target = 719_204usize;
+        let lo = (target as f64 * 0.95) as usize;
+        let hi = (target as f64 * 1.05) as usize;
+        println!("ApexMHC param count = {} (target ~{}, range [{}, {}])", p, target, lo, hi);
+        assert!(p >= lo && p <= hi, "ApexMHC params {} outside +/-5% of {}", p, target);
+
+        let tokens = vec![1usize, 65, 66, 67, 68];
+        let targets = vec![65usize, 66, 67, 68, 2];
+        let eps = 2e-3f32;
+        let mut m = TernaryModel::new_tiny(ArchKind::ApexMHC, 99);
+        for v in &mut m.emb { *v *= 5.0; }
+        m.zero_grad();
+        let (logits, cache) = m.forward(&tokens);
+        let (_, dlogits, _) = TernaryModel::loss_and_grad(&logits, &targets, 0);
+        m.backward(&dlogits, &cache);
+
+        let mut ana = Vec::new();
+        let mut num = Vec::new();
+        for &tok in &[1usize, 65, 67] {
+            for d in 0..m.d_model {
+                let idx = tok * m.d_model + d;
+                let orig = m.emb[idx];
+                let (ep, em) = (orig + eps, orig - eps);
+                let h = (ep as f64) - (em as f64);
+                m.emb[idx] = ep;
+                let lp = ce_loss_f64(&m.forward(&tokens).0, &targets);
+                m.emb[idx] = em;
+                let lm = ce_loss_f64(&m.forward(&tokens).0, &targets);
+                m.emb[idx] = orig;
+                ana.push(m.demb[idx]);
+                num.push(((lp - lm) / h) as f32);
+            }
+        }
+        let err_emb = vec_rel_l2(&ana, &num);
+
+        // 4th-order central finite diff on mhc_gates[1] (res_logit, pre_logit, post_logit)
+        let eps_m = 4e-2f32;
+        let mut ana_mhc = Vec::new();
+        let mut num_mhc = Vec::new();
+        for d in 0..m.d_model {
+            for kind in 0..3 {
+                let (orig, ana_g) = match kind {
+                    0 => (m.mhc_gates[1].res_logit[d], m.mhc_gates[1].dres_logit[d]),
+                    1 => (m.mhc_gates[1].pre_logit[d], m.mhc_gates[1].dpre_logit[d]),
+                    _ => (m.mhc_gates[1].post_logit[d], m.mhc_gates[1].dpost_logit[d]),
+                };
+                let p1 = orig + eps_m; let m1 = orig - eps_m;
+                let p2 = orig + 2.0 * eps_m; let m2 = orig - 2.0 * eps_m;
+                let h = ((p1 as f64) - (m1 as f64)) * 0.5;
+                let mut eval_at = |val: f32| -> f64 {
+                    match kind {
+                        0 => m.mhc_gates[1].res_logit[d] = val,
+                        1 => m.mhc_gates[1].pre_logit[d] = val,
+                        _ => m.mhc_gates[1].post_logit[d] = val,
+                    }
+                    ce_loss_f64(&m.forward(&tokens).0, &targets)
+                };
+                let f_m2 = eval_at(m2);
+                let f_m1 = eval_at(m1);
+                let f_p1 = eval_at(p1);
+                let f_p2 = eval_at(p2);
+                let _ = eval_at(orig);
+                ana_mhc.push(ana_g);
+                num_mhc.push(((f_m2 - 8.0 * f_m1 + 8.0 * f_p1 - f_p2) / (12.0 * h)) as f32);
+            }
+        }
+        let err_mhc = vec_rel_l2(&ana_mhc, &num_mhc);
+        println!("End-to-end ApexMHC grad rel_l2: emb={:.2e} mhc_gates={:.2e}", err_emb, err_mhc);
+        assert!(err_emb < 1e-4, "ApexMHC emb grad rel_l2 = {:.2e}", err_emb);
+        assert!(err_mhc < 1e-4, "ApexMHC mhc_gates grad rel_l2 = {:.2e}", err_mhc);
+    }
+
+    #[test]
+    fn test_apex_ssm3to1_param_budget_and_end_to_end_grad() {
+        let m_full = TernaryModel::new(ArchKind::ApexSSM3to1, 7);
+        let p = m_full.param_count();
+        let target = 719_204usize;
+        let lo = (target as f64 * 0.95) as usize;
+        let hi = (target as f64 * 1.05) as usize;
+        println!("ApexSSM3to1 param count = {} (target ~{}, range [{}, {}])", p, target, lo, hi);
+        assert!(p >= lo && p <= hi, "ApexSSM3to1 params {} outside +/-5% of {}", p, target);
+
+        let tokens = vec![1usize, 65, 66, 67, 68];
+        let targets = vec![65usize, 66, 67, 68, 2];
+        let eps = 8e-4f32;
+        let mut m = TernaryModel::new_tiny(ArchKind::ApexSSM3to1, 99);
+        for v in &mut m.emb { *v *= 5.0; }
+        m.zero_grad();
+        let (logits, cache) = m.forward(&tokens);
+        let (_, dlogits, _) = TernaryModel::loss_and_grad(&logits, &targets, 0);
+        m.backward(&dlogits, &cache);
+
+        let mut ana = Vec::new();
+        let mut num = Vec::new();
+        for &tok in &[1usize, 65, 67] {
+            for d in 0..m.d_model {
+                let idx = tok * m.d_model + d;
+                let orig = m.emb[idx];
+                let p1 = orig + eps; let m1 = orig - eps;
+                let p2 = orig + 2.0 * eps; let m2 = orig - 2.0 * eps;
+                let h = ((p1 as f64) - (m1 as f64)) * 0.5;
+                m.emb[idx] = m2; let f_m2 = ce_loss_f64(&m.forward(&tokens).0, &targets);
+                m.emb[idx] = m1; let f_m1 = ce_loss_f64(&m.forward(&tokens).0, &targets);
+                m.emb[idx] = p1; let f_p1 = ce_loss_f64(&m.forward(&tokens).0, &targets);
+                m.emb[idx] = p2; let f_p2 = ce_loss_f64(&m.forward(&tokens).0, &targets);
+                m.emb[idx] = orig;
+                ana.push(m.demb[idx]);
+                num.push(((f_m2 - 8.0 * f_m1 + 8.0 * f_p1 - f_p2) / (12.0 * h)) as f32);
+            }
+        }
+        let err = vec_rel_l2(&ana, &num);
+        println!("End-to-end ApexSSM3to1 emb grad rel_l2 = {:.2e}", err);
+        assert!(err < 1e-4, "ApexSSM3to1 emb grad rel_l2 = {:.2e}", err);
     }
 }

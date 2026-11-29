@@ -838,6 +838,636 @@ impl TalsgGate {
     }
 }
 
+
+/// Pure Rust 1.58-bit Ternary Mamba-2 / SSD (Structured State-Space Duality) layer.
+/// Fused BitLinear in_proj -> depthwise causal ternary conv1d + SiLU -> scalar-decay SSD scan
+/// `h_t = a_t * h_{t-1} + b_t * x_t`, `y_t = c_t * h_t + d * x_t` -> SiLU gate + RMSNorm -> BitLinear out_proj.
+#[derive(Clone, Debug)]
+pub struct TernaryMamba2SSD {
+    pub d_model: usize,
+    pub d_inner: usize,
+    pub n_heads: usize,
+    pub head_dim: usize,
+    pub d_state: usize,
+    pub in_proj: BitLinear,
+    pub conv: CausalTernaryConv1d,
+    pub a_log: Vec<f32>,
+    pub da_log: Vec<f32>,
+    pub dt_bias: Vec<f32>,
+    pub ddt_bias: Vec<f32>,
+    pub d_skip: Vec<f32>,
+    pub dd_skip: Vec<f32>,
+    pub out_norm: RMSNorm,
+    pub out_proj: BitLinear,
+}
+
+pub struct Mamba2Cache {
+    pub u: Vec<f32>,
+    pub in_q: Vec<i8>,
+    pub in_s: f32,
+    pub z: Vec<f32>,
+    pub xbc_raw: Vec<f32>,
+    pub xbc_conv: Vec<f32>,
+    pub conv_q: Vec<i8>,
+    pub conv_s: f32,
+    pub xbc: Vec<f32>,
+    pub dt_raw: Vec<f32>,
+    pub dt_vals: Vec<f32>,
+    pub a_vals: Vec<f32>,
+    pub states: Vec<f32>,
+    pub y_scan: Vec<f32>,
+    pub y_gated: Vec<f32>,
+    pub y_norm: Vec<f32>,
+    pub norm_ir: Vec<f32>,
+    pub out_q: Vec<i8>,
+    pub out_s: f32,
+}
+
+#[inline]
+fn sigmoid_f32(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+#[inline]
+fn softplus_f32(x: f32) -> f32 {
+    if x > 20.0 {
+        x
+    } else if x < -20.0 {
+        x.exp()
+    } else {
+        (1.0 + x.exp()).ln()
+    }
+}
+
+impl TernaryMamba2SSD {
+    pub fn new(d_model: usize, d_inner: usize, n_heads: usize, d_state: usize, rng: &mut Rng) -> Self {
+        assert_eq!(d_inner % n_heads, 0);
+        let head_dim = d_inner / n_heads;
+        let xbc_dim = d_inner + 2 * n_heads * d_state;
+        let proj_dim = d_inner + xbc_dim + n_heads;
+        let a_log: Vec<f32> = (0..n_heads)
+            .map(|h| {
+                if n_heads <= 1 {
+                    -0.5
+                } else {
+                    -1.5 + 2.0 * (h as f32) / ((n_heads - 1) as f32)
+                }
+            })
+            .collect();
+        Self {
+            d_model,
+            d_inner,
+            n_heads,
+            head_dim,
+            d_state,
+            in_proj: BitLinear::new(d_model, proj_dim, rng),
+            conv: CausalTernaryConv1d::new(xbc_dim, 4, rng),
+            a_log,
+            da_log: vec![0.0; n_heads],
+            dt_bias: vec![-1.5; n_heads],
+            ddt_bias: vec![0.0; n_heads],
+            d_skip: vec![1.0; n_heads],
+            dd_skip: vec![0.0; n_heads],
+            out_norm: RMSNorm::new(d_inner),
+            out_proj: BitLinear::new(d_inner, d_model, rng),
+        }
+    }
+
+    pub fn param_count(&self) -> usize {
+        self.in_proj.param_count()
+            + self.conv.param_count()
+            + self.a_log.len()
+            + self.dt_bias.len()
+            + self.d_skip.len()
+            + self.out_norm.dim
+            + self.out_proj.param_count()
+    }
+
+    pub fn zero_grad(&mut self) {
+        self.in_proj.zero_grad();
+        self.conv.zero_grad();
+        self.da_log.fill(0.0);
+        self.ddt_bias.fill(0.0);
+        self.dd_skip.fill(0.0);
+        self.out_norm.zero_grad();
+        self.out_proj.zero_grad();
+    }
+
+    pub fn forward(&self, u: &[f32], seq_len: usize) -> (Vec<f32>, Mamba2Cache) {
+        let h_cnt = self.n_heads;
+        let p_dim = self.head_dim;
+        let n_dim = self.d_state;
+        let d_in = self.d_inner;
+        let xbc_dim = d_in + 2 * h_cnt * n_dim;
+        let proj_dim = d_in + xbc_dim + h_cnt;
+
+        let (proj, in_q, in_s) = self.in_proj.forward(u, seq_len);
+
+        let mut z = vec![0.0f32; seq_len * d_in];
+        let mut xbc_raw = vec![0.0f32; seq_len * xbc_dim];
+        let mut dt_raw = vec![0.0f32; seq_len * h_cnt];
+        for t in 0..seq_len {
+            let p_row = &proj[t * proj_dim..(t + 1) * proj_dim];
+            z[t * d_in..(t + 1) * d_in].copy_from_slice(&p_row[0..d_in]);
+            xbc_raw[t * xbc_dim..(t + 1) * xbc_dim].copy_from_slice(&p_row[d_in..d_in + xbc_dim]);
+            dt_raw[t * h_cnt..(t + 1) * h_cnt].copy_from_slice(&p_row[d_in + xbc_dim..proj_dim]);
+        }
+
+        let (xbc_conv, conv_q, conv_s) = self.conv.forward(&xbc_raw, seq_len);
+        let mut xbc = vec![0.0f32; xbc_conv.len()];
+        for (dst, &v) in xbc.iter_mut().zip(xbc_conv.iter()) {
+            *dst = v * sigmoid_f32(v);
+        }
+
+        let mut dt_vals = vec![0.0f32; seq_len * h_cnt];
+        let mut a_vals = vec![0.0f32; seq_len * h_cnt];
+        let mut states = vec![0.0f32; seq_len * h_cnt * p_dim * n_dim];
+        let mut y_scan = vec![0.0f32; seq_len * d_in];
+
+        let rates: Vec<f32> = self.a_log.iter().map(|&al| al.exp()).collect();
+        let b_off = d_in;
+        let c_off = d_in + h_cnt * n_dim;
+
+        for t in 0..seq_len {
+            let xbc_t = &xbc[t * xbc_dim..(t + 1) * xbc_dim];
+            for h in 0..h_cnt {
+                let dt_pre = dt_raw[t * h_cnt + h] + self.dt_bias[h];
+                let dt = softplus_f32(dt_pre);
+                let a = (-rates[h] * dt).exp();
+                dt_vals[t * h_cnt + h] = dt;
+                a_vals[t * h_cnt + h] = a;
+
+                let d_val = self.d_skip[h];
+                let b_h = &xbc_t[b_off + h * n_dim..b_off + (h + 1) * n_dim];
+                let c_h = &xbc_t[c_off + h * n_dim..c_off + (h + 1) * n_dim];
+
+                for p in 0..p_dim {
+                    let xv = xbc_t[h * p_dim + p];
+                    let mut acc_y = d_val * xv;
+                    let cur_base = ((t * h_cnt + h) * p_dim + p) * n_dim;
+                    if t == 0 {
+                        for n in 0..n_dim {
+                            let s_cur = (dt * b_h[n]) * xv;
+                            states[cur_base + n] = s_cur;
+                            acc_y += c_h[n] * s_cur;
+                        }
+                    } else {
+                        let prev_base = (((t - 1) * h_cnt + h) * p_dim + p) * n_dim;
+                        for n in 0..n_dim {
+                            let s_prev = states[prev_base + n];
+                            let s_cur = a * s_prev + (dt * b_h[n]) * xv;
+                            states[cur_base + n] = s_cur;
+                            acc_y += c_h[n] * s_cur;
+                        }
+                    }
+                    y_scan[t * d_in + h * p_dim + p] = acc_y;
+                }
+            }
+        }
+
+        let mut y_gated = vec![0.0f32; seq_len * d_in];
+        for i in 0..y_gated.len() {
+            let zv = z[i];
+            y_gated[i] = y_scan[i] * (zv * sigmoid_f32(zv));
+        }
+
+        let (y_norm, norm_ir) = self.out_norm.forward(&y_gated, seq_len);
+        let (out, out_q, out_s) = self.out_proj.forward(&y_norm, seq_len);
+
+        (
+            out,
+            Mamba2Cache {
+                u: u.to_vec(),
+                in_q,
+                in_s,
+                z,
+                xbc_raw,
+                xbc_conv,
+                conv_q,
+                conv_s,
+                xbc,
+                dt_raw,
+                dt_vals,
+                a_vals,
+                states,
+                y_scan,
+                y_gated,
+                y_norm,
+                norm_ir,
+                out_q,
+                out_s,
+            },
+        )
+    }
+
+    pub fn backward(&mut self, dout: &[f32], cache: &Mamba2Cache, seq_len: usize) -> Vec<f32> {
+        let h_cnt = self.n_heads;
+        let p_dim = self.head_dim;
+        let n_dim = self.d_state;
+        let d_in = self.d_inner;
+        let xbc_dim = d_in + 2 * h_cnt * n_dim;
+        let proj_dim = d_in + xbc_dim + h_cnt;
+
+        let dy_norm = self
+            .out_proj
+            .backward(&cache.y_norm, dout, &cache.out_q, cache.out_s, seq_len);
+        let dy_gated = self
+            .out_norm
+            .backward(&cache.y_gated, &cache.norm_ir, &dy_norm, seq_len);
+
+        let mut dy_scan = vec![0.0f32; seq_len * d_in];
+        let mut dz = vec![0.0f32; seq_len * d_in];
+        for i in 0..dy_gated.len() {
+            let zv = cache.z[i];
+            let sig = sigmoid_f32(zv);
+            let silu = zv * sig;
+            dy_scan[i] = dy_gated[i] * silu;
+            dz[i] = dy_gated[i] * cache.y_scan[i] * sig * (1.0 + zv * (1.0 - sig));
+        }
+
+        let mut ds_next = vec![0.0f32; h_cnt * p_dim * n_dim];
+        let mut dxbc = vec![0.0f32; seq_len * xbc_dim];
+        let mut ddt_raw = vec![0.0f32; seq_len * h_cnt];
+        let rates: Vec<f32> = self.a_log.iter().map(|&al| al.exp()).collect();
+        let b_off = d_in;
+        let c_off = d_in + h_cnt * n_dim;
+
+        for t in (0..seq_len).rev() {
+            let xbc_t = &cache.xbc[t * xbc_dim..(t + 1) * xbc_dim];
+            let dxbc_t = &mut dxbc[t * xbc_dim..(t + 1) * xbc_dim];
+
+            for h in 0..h_cnt {
+                let dt = cache.dt_vals[t * h_cnt + h];
+                let a = cache.a_vals[t * h_cnt + h];
+                let rate = rates[h];
+                let d_val = self.d_skip[h];
+                let mut da_acc = 0.0f32;
+                let mut ddt_acc = 0.0f32;
+
+                for p in 0..p_dim {
+                    let dy_p = dy_scan[t * d_in + h * p_dim + p];
+                    let xv = xbc_t[h * p_dim + p];
+                    self.dd_skip[h] += dy_p * xv;
+                    let mut dx_p = dy_p * d_val;
+
+                    let cur_base = ((t * h_cnt + h) * p_dim + p) * n_dim;
+                    let ds_base = (h * p_dim + p) * n_dim;
+
+                    for n in 0..n_dim {
+                        let s_cur = cache.states[cur_base + n];
+                        let s_prev = if t == 0 {
+                            0.0
+                        } else {
+                            cache.states[(((t - 1) * h_cnt + h) * p_dim + p) * n_dim + n]
+                        };
+                        let b_raw = xbc_t[b_off + h * n_dim + n];
+                        let c_val = xbc_t[c_off + h * n_dim + n];
+
+                        let ds = ds_next[ds_base + n] + dy_p * c_val;
+                        dxbc_t[c_off + h * n_dim + n] += dy_p * s_cur;
+                        da_acc += ds * s_prev;
+
+                        let db_val = ds * xv;
+                        ddt_acc += db_val * b_raw;
+                        dxbc_t[b_off + h * n_dim + n] += db_val * dt;
+                        dx_p += ds * (dt * b_raw);
+
+                        ds_next[ds_base + n] = ds * a;
+                    }
+                    dxbc_t[h * p_dim + p] = dx_p;
+                }
+
+                // Backprop through a = exp(-rate * dt) and dt = softplus(dt_raw + dt_bias)
+                self.da_log[h] += da_acc * (-dt * a) * rate;
+                let ddt_total = ddt_acc + da_acc * (-rate * a);
+                let dt_pre = cache.dt_raw[t * h_cnt + h] + self.dt_bias[h];
+                let ddt_pre = ddt_total * sigmoid_f32(dt_pre);
+                ddt_raw[t * h_cnt + h] = ddt_pre;
+                self.ddt_bias[h] += ddt_pre;
+            }
+        }
+
+        let mut dxbc_conv = vec![0.0f32; dxbc.len()];
+        for i in 0..dxbc.len() {
+            let v = cache.xbc_conv[i];
+            let sig = sigmoid_f32(v);
+            dxbc_conv[i] = dxbc[i] * sig * (1.0 + v * (1.0 - sig));
+        }
+
+        let dxbc_raw = self
+            .conv
+            .backward(&cache.xbc_raw, &dxbc_conv, &cache.conv_q, cache.conv_s, seq_len);
+
+        let mut dproj = vec![0.0f32; seq_len * proj_dim];
+        for t in 0..seq_len {
+            let dp_row = &mut dproj[t * proj_dim..(t + 1) * proj_dim];
+            dp_row[0..d_in].copy_from_slice(&dz[t * d_in..(t + 1) * d_in]);
+            dp_row[d_in..d_in + xbc_dim].copy_from_slice(&dxbc_raw[t * xbc_dim..(t + 1) * xbc_dim]);
+            dp_row[d_in + xbc_dim..proj_dim].copy_from_slice(&ddt_raw[t * h_cnt..(t + 1) * h_cnt]);
+        }
+
+        self.in_proj
+            .backward(&cache.u, &dproj, &cache.in_q, cache.in_s, seq_len)
+    }
+}
+
+
+/// 1.58-bit SwiGLU FFN: w_down(silu(w_gate(x)) * w_up(x)) with exact analytical backward & DZR tracking.
+#[derive(Clone, Debug)]
+pub struct TernarySwiGLUFFN {
+    pub d_model: usize,
+    pub d_ff: usize,
+    pub w_gate: BitLinear,
+    pub w_up: BitLinear,
+    pub w_down: BitLinear,
+    pub neuron_active_ema: Vec<f32>,
+}
+
+pub struct SwiGLUCache {
+    pub x: Vec<f32>,
+    pub gate_pre: Vec<f32>,
+    pub gate_sig: Vec<f32>,
+    pub up_pre: Vec<f32>,
+    pub hidden: Vec<f32>,
+    pub gq: Vec<i8>,
+    pub gs: f32,
+    pub uq: Vec<i8>,
+    pub us: f32,
+    pub dq: Vec<i8>,
+    pub ds: f32,
+}
+
+impl TernarySwiGLUFFN {
+    pub fn new(d_model: usize, d_ff: usize, rng: &mut Rng) -> Self {
+        Self {
+            d_model,
+            d_ff,
+            w_gate: BitLinear::new(d_model, d_ff, rng),
+            w_up: BitLinear::new(d_model, d_ff, rng),
+            w_down: BitLinear::new(d_ff, d_model, rng),
+            neuron_active_ema: vec![0.5; d_ff],
+        }
+    }
+
+    pub fn param_count(&self) -> usize {
+        self.w_gate.param_count() + self.w_up.param_count() + self.w_down.param_count()
+    }
+
+    pub fn zero_grad(&mut self) {
+        self.w_gate.zero_grad();
+        self.w_up.zero_grad();
+        self.w_down.zero_grad();
+    }
+
+    pub fn forward(&self, x: &[f32], seq_len: usize) -> (Vec<f32>, SwiGLUCache) {
+        let (gate_pre, gq, gs) = self.w_gate.forward(x, seq_len);
+        let (up_pre, uq, us) = self.w_up.forward(x, seq_len);
+        let n = gate_pre.len();
+        let mut gate_sig = vec![0.0f32; n];
+        let mut hidden = vec![0.0f32; n];
+        for i in 0..n {
+            let sig = 1.0 / (1.0 + (-gate_pre[i]).exp());
+            gate_sig[i] = sig;
+            hidden[i] = (gate_pre[i] * sig) * up_pre[i];
+        }
+        let (out, dq, ds) = self.w_down.forward(&hidden, seq_len);
+        (
+            out,
+            SwiGLUCache {
+                x: x.to_vec(),
+                gate_pre,
+                gate_sig,
+                up_pre,
+                hidden,
+                gq,
+                gs,
+                uq,
+                us,
+                dq,
+                ds,
+            },
+        )
+    }
+
+    pub fn backward(&mut self, dy: &[f32], cache: &SwiGLUCache, seq_len: usize) -> Vec<f32> {
+        let inv_t = 1.0 / (seq_len.max(1) as f32);
+        for n in 0..self.d_ff {
+            let mut active = 0.0f32;
+            for t in 0..seq_len {
+                if cache.gate_pre[t * self.d_ff + n] > 0.0 {
+                    active += 1.0;
+                }
+            }
+            self.neuron_active_ema[n] = 0.9 * self.neuron_active_ema[n] + 0.1 * (active * inv_t);
+        }
+
+        let dhidden = self.w_down.backward(&cache.hidden, dy, &cache.dq, cache.ds, seq_len);
+        let n = dhidden.len();
+        let mut dgate_pre = vec![0.0f32; n];
+        let mut dup_pre = vec![0.0f32; n];
+        for i in 0..n {
+            let dh = dhidden[i];
+            let g = cache.gate_pre[i];
+            let sig = cache.gate_sig[i];
+            let silu = g * sig;
+            let dsilu = sig * (1.0 + g * (1.0 - sig));
+            dgate_pre[i] = dh * cache.up_pre[i] * dsilu;
+            dup_pre[i] = dh * silu;
+        }
+        let dx_g = self.w_gate.backward(&cache.x, &dgate_pre, &cache.gq, cache.gs, seq_len);
+        let dx_u = self.w_up.backward(&cache.x, &dup_pre, &cache.uq, cache.us, seq_len);
+        let mut dx = vec![0.0f32; dx_g.len()];
+        for i in 0..dx.len() {
+            dx[i] = dx_g[i] + dx_u[i];
+        }
+        dx
+    }
+}
+
+
+/// 2-Stream Birkhoff Manifold-Constrained Hyper-Connections (mHC).
+/// Doubly-stochastic 2x2 mixing matrix M = [[p, 1-p], [1-p, p]] with p = sigmoid(res_logit)
+/// guarantees exact Birkhoff polytope B_2 membership (row/col sums = 1, spectral norm = 1).
+#[derive(Clone, Debug)]
+pub struct BirkhoffMHC2 {
+    pub d_model: usize,
+    pub res_logit: Vec<f32>,
+    pub pre_logit: Vec<f32>,
+    pub post_logit: Vec<f32>,
+    pub dres_logit: Vec<f32>,
+    pub dpre_logit: Vec<f32>,
+    pub dpost_logit: Vec<f32>,
+}
+
+pub struct BirkhoffMHC2Cache {
+    pub h_a: Vec<f32>,
+    pub h_b: Vec<f32>,
+    pub delta: Vec<f32>,
+    pub p: Vec<f32>,
+    pub w_pre: Vec<f32>,
+    pub w_post: Vec<f32>,
+}
+
+impl BirkhoffMHC2 {
+    pub fn new(d_model: usize, block_idx: usize) -> Self {
+        let res_logit = vec![1.2f32; d_model];
+        let mut pre_logit = vec![0.0f32; d_model];
+        let mut post_logit = vec![0.0f32; d_model];
+        for d in 0..d_model {
+            let sign = if (d + block_idx) % 2 == 0 { 1.0f32 } else { -1.0f32 };
+            pre_logit[d] = 0.35 * sign;
+            post_logit[d] = 0.35 * sign;
+        }
+        Self {
+            d_model,
+            res_logit,
+            pre_logit,
+            post_logit,
+            dres_logit: vec![0.0; d_model],
+            dpre_logit: vec![0.0; d_model],
+            dpost_logit: vec![0.0; d_model],
+        }
+    }
+
+    pub fn param_count(&self) -> usize {
+        self.res_logit.len() + self.pre_logit.len() + self.post_logit.len()
+    }
+
+    pub fn zero_grad(&mut self) {
+        self.dres_logit.fill(0.0);
+        self.dpre_logit.fill(0.0);
+        self.dpost_logit.fill(0.0);
+    }
+
+    #[inline]
+    fn sigmoid(x: f32) -> f32 {
+        1.0 / (1.0 + (-x).exp())
+    }
+
+    pub fn forward_pre(&self, h_a: &[f32], h_b: &[f32], seq_len: usize) -> Vec<f32> {
+        let mut x_in = vec![0.0f32; seq_len * self.d_model];
+        for d in 0..self.d_model {
+            let wp = Self::sigmoid(self.pre_logit[d]);
+            let one_m_wp = 1.0 - wp;
+            for t in 0..seq_len {
+                let idx = t * self.d_model + d;
+                x_in[idx] = wp * h_a[idx] + one_m_wp * h_b[idx];
+            }
+        }
+        x_in
+    }
+
+    pub fn forward_mix(
+        &self,
+        h_a: &[f32],
+        h_b: &[f32],
+        delta: &[f32],
+        seq_len: usize,
+    ) -> (Vec<f32>, Vec<f32>, BirkhoffMHC2Cache) {
+        let mut p = vec![0.0f32; self.d_model];
+        let mut w_pre = vec![0.0f32; self.d_model];
+        let mut w_post = vec![0.0f32; self.d_model];
+        for d in 0..self.d_model {
+            p[d] = Self::sigmoid(self.res_logit[d]);
+            w_pre[d] = Self::sigmoid(self.pre_logit[d]);
+            w_post[d] = Self::sigmoid(self.post_logit[d]);
+        }
+        let n = seq_len * self.d_model;
+        let mut h_a_out = vec![0.0f32; n];
+        let mut h_b_out = vec![0.0f32; n];
+        for t in 0..seq_len {
+            let base = t * self.d_model;
+            for d in 0..self.d_model {
+                let idx = base + d;
+                let pd = p[d];
+                let qd = 1.0 - pd;
+                let wp2 = 2.0 * w_post[d];
+                let wq2 = 2.0 * (1.0 - w_post[d]);
+                let a = h_a[idx];
+                let b = h_b[idx];
+                let dl = delta[idx];
+                h_a_out[idx] = pd * a + qd * b + wp2 * dl;
+                h_b_out[idx] = qd * a + pd * b + wq2 * dl;
+            }
+        }
+        (
+            h_a_out,
+            h_b_out,
+            BirkhoffMHC2Cache {
+                h_a: h_a.to_vec(),
+                h_b: h_b.to_vec(),
+                delta: delta.to_vec(),
+                p,
+                w_pre,
+                w_post,
+            },
+        )
+    }
+
+    /// Backward through doubly-stochastic Birkhoff mixing & post-write.
+    /// Returns (dha_res, dhb_res, d_delta).
+    pub fn backward_mix(
+        &mut self,
+        dha_out: &[f32],
+        dhb_out: &[f32],
+        cache: &BirkhoffMHC2Cache,
+        seq_len: usize,
+    ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
+        let n = seq_len * self.d_model;
+        let mut dha_res = vec![0.0f32; n];
+        let mut dhb_res = vec![0.0f32; n];
+        let mut d_delta = vec![0.0f32; n];
+        for d in 0..self.d_model {
+            let pd = cache.p[d];
+            let qd = 1.0 - pd;
+            let wpo = cache.w_post[d];
+            let wp2 = 2.0 * wpo;
+            let wq2 = 2.0 * (1.0 - wpo);
+            let mut dp_sum = 0.0f32;
+            let mut dwpost_sum = 0.0f32;
+            for t in 0..seq_len {
+                let idx = t * self.d_model + d;
+                let ga = dha_out[idx];
+                let gb = dhb_out[idx];
+                let gdiff = ga - gb;
+                dha_res[idx] = pd * ga + qd * gb;
+                dhb_res[idx] = qd * ga + pd * gb;
+                d_delta[idx] = wp2 * ga + wq2 * gb;
+                dp_sum += (cache.h_a[idx] - cache.h_b[idx]) * gdiff;
+                dwpost_sum += 2.0 * cache.delta[idx] * gdiff;
+            }
+            self.dres_logit[d] += dp_sum * pd * qd;
+            self.dpost_logit[d] += dwpost_sum * wpo * (1.0 - wpo);
+        }
+        (dha_res, dhb_res, d_delta)
+    }
+
+    /// Backward through pre-read x_in = w_pre * h_a + (1 - w_pre) * h_b.
+    /// Accumulates into dha and dhb in place.
+    pub fn backward_pre(
+        &mut self,
+        dx_in: &[f32],
+        cache: &BirkhoffMHC2Cache,
+        seq_len: usize,
+        dha: &mut [f32],
+        dhb: &mut [f32],
+    ) {
+        for d in 0..self.d_model {
+            let wp = cache.w_pre[d];
+            let one_m_wp = 1.0 - wp;
+            let mut dwpre_sum = 0.0f32;
+            for t in 0..seq_len {
+                let idx = t * self.d_model + d;
+                let gx = dx_in[idx];
+                dha[idx] += wp * gx;
+                dhb[idx] += one_m_wp * gx;
+                dwpre_sum += gx * (cache.h_a[idx] - cache.h_b[idx]);
+            }
+            self.dpre_logit[d] += dwpre_sum * wp * one_m_wp;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1107,5 +1737,229 @@ mod tests {
         let err_tb = vec_rel_l2(&dblk, &num_dblk);
         println!("TalsgGate rel_l2: dh={:.2e} dh0={:.2e} dblk={:.2e}", err_th, err_th0, err_tb);
         assert!(err_th < 1e-4 && err_th0 < 1e-4 && err_tb < 1e-4);
+    }
+
+    #[test]
+    fn test_mamba2_ssd_finite_diff() {
+        let mut rng = Rng::from_seed(105);
+        let seq = 5;
+        let d_model = 8;
+        let d_inner = 12;
+        let n_heads = 3;
+        let d_state = 4;
+        let eps = 2.5e-2f32;
+
+        let mut m2 = TernaryMamba2SSD::new(d_model, d_inner, n_heads, d_state, &mut rng);
+        for g in &mut m2.out_norm.g {
+            *g = 0.8 + 0.4 * rng.next_f32();
+        }
+        for b in &mut m2.dt_bias {
+            *b = 0.0;
+        }
+        for d in &mut m2.d_skip {
+            *d = 0.35;
+        }
+        let x: Vec<f32> = (0..seq * d_model).map(|_| 2.0 * rng.next_normal()).collect();
+        let dy: Vec<f32> = (0..seq * d_model).map(|_| rng.next_normal()).collect();
+
+        let eval_loss = |layer: &TernaryMamba2SSD, inp: &[f32]| -> f64 {
+            let (y, _) = layer.forward(inp, seq);
+            y.iter().zip(dy.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum()
+        };
+
+        m2.zero_grad();
+        let (_, cache) = m2.forward(&x, seq);
+        let dx = m2.backward(&dy, &cache, seq);
+
+        // 4-point central difference: (f(-2h) - 8f(-h) + 8f(+h) - f(+2h)) / (12h)
+        // Eliminates O(h^2) curvature while keeping f32 cancellation < 1e-5.
+        let mut num_dx = vec![0.0f32; x.len()];
+        for i in 0..x.len() {
+            let mut x1 = x.clone(); x1[i] = x[i] + eps;
+            let mut x2 = x.clone(); x2[i] = x[i] - eps;
+            let mut x3 = x.clone(); x3[i] = x[i] + 2.0 * eps;
+            let mut x4 = x.clone(); x4[i] = x[i] - 2.0 * eps;
+            let h = ((x1[i] as f64) - (x2[i] as f64)) * 0.5;
+            let g = (eval_loss(&m2, &x4) - 8.0 * eval_loss(&m2, &x2) + 8.0 * eval_loss(&m2, &x1) - eval_loss(&m2, &x3)) / (12.0 * h);
+            num_dx[i] = g as f32;
+        }
+        let err_dx = vec_rel_l2(&dx, &num_dx);
+
+        let mut num_da = vec![0.0f32; n_heads];
+        for i in 0..n_heads {
+            let orig = m2.a_log[i];
+            let p1 = orig + eps; let m1 = orig - eps;
+            let p2 = orig + 2.0 * eps; let m2v = orig - 2.0 * eps;
+            let h = ((p1 as f64) - (m1 as f64)) * 0.5;
+            m2.a_log[i] = m2v; let f_m2 = eval_loss(&m2, &x);
+            m2.a_log[i] = m1;  let f_m1 = eval_loss(&m2, &x);
+            m2.a_log[i] = p1;  let f_p1 = eval_loss(&m2, &x);
+            m2.a_log[i] = p2;  let f_p2 = eval_loss(&m2, &x);
+            m2.a_log[i] = orig;
+            num_da[i] = ((f_m2 - 8.0 * f_m1 + 8.0 * f_p1 - f_p2) / (12.0 * h)) as f32;
+        }
+        let err_da = vec_rel_l2(&m2.da_log, &num_da);
+
+        let mut num_ddt = vec![0.0f32; n_heads];
+        for i in 0..n_heads {
+            let orig = m2.dt_bias[i];
+            let p1 = orig + eps; let m1 = orig - eps;
+            let p2 = orig + 2.0 * eps; let m2v = orig - 2.0 * eps;
+            let h = ((p1 as f64) - (m1 as f64)) * 0.5;
+            m2.dt_bias[i] = m2v; let f_m2 = eval_loss(&m2, &x);
+            m2.dt_bias[i] = m1;  let f_m1 = eval_loss(&m2, &x);
+            m2.dt_bias[i] = p1;  let f_p1 = eval_loss(&m2, &x);
+            m2.dt_bias[i] = p2;  let f_p2 = eval_loss(&m2, &x);
+            m2.dt_bias[i] = orig;
+            num_ddt[i] = ((f_m2 - 8.0 * f_m1 + 8.0 * f_p1 - f_p2) / (12.0 * h)) as f32;
+        }
+        let err_ddt = vec_rel_l2(&m2.ddt_bias, &num_ddt);
+
+        let mut num_dd = vec![0.0f32; n_heads];
+        for i in 0..n_heads {
+            let orig = m2.d_skip[i];
+            let p1 = orig + eps; let m1 = orig - eps;
+            let p2 = orig + 2.0 * eps; let m2v = orig - 2.0 * eps;
+            let h = ((p1 as f64) - (m1 as f64)) * 0.5;
+            m2.d_skip[i] = m2v; let f_m2 = eval_loss(&m2, &x);
+            m2.d_skip[i] = m1;  let f_m1 = eval_loss(&m2, &x);
+            m2.d_skip[i] = p1;  let f_p1 = eval_loss(&m2, &x);
+            m2.d_skip[i] = p2;  let f_p2 = eval_loss(&m2, &x);
+            m2.d_skip[i] = orig;
+            num_dd[i] = ((f_m2 - 8.0 * f_m1 + 8.0 * f_p1 - f_p2) / (12.0 * h)) as f32;
+        }
+        let err_dd = vec_rel_l2(&m2.dd_skip, &num_dd);
+
+        let mut num_dg = vec![0.0f32; d_inner];
+        for i in 0..d_inner {
+            let orig = m2.out_norm.g[i];
+            let p1 = orig + eps; let m1 = orig - eps;
+            let p2 = orig + 2.0 * eps; let m2v = orig - 2.0 * eps;
+            let h = ((p1 as f64) - (m1 as f64)) * 0.5;
+            m2.out_norm.g[i] = m2v; let f_m2 = eval_loss(&m2, &x);
+            m2.out_norm.g[i] = m1;  let f_m1 = eval_loss(&m2, &x);
+            m2.out_norm.g[i] = p1;  let f_p1 = eval_loss(&m2, &x);
+            m2.out_norm.g[i] = p2;  let f_p2 = eval_loss(&m2, &x);
+            m2.out_norm.g[i] = orig;
+            num_dg[i] = ((f_m2 - 8.0 * f_m1 + 8.0 * f_p1 - f_p2) / (12.0 * h)) as f32;
+        }
+        let err_dg = vec_rel_l2(&m2.out_norm.dg, &num_dg);
+
+        let max_err = err_dx.max(err_da).max(err_ddt).max(err_dd).max(err_dg);
+        println!(
+            "TernaryMamba2SSD finite-diff rel_l2: dx={:.2e} da_log={:.2e} ddt_bias={:.2e} dd_skip={:.2e} out_norm_dg={:.2e} max={:.2e}",
+            err_dx, err_da, err_ddt, err_dd, err_dg, max_err
+        );
+        assert!(max_err < 1e-4, "TernaryMamba2SSD finite-diff failed: max_err={:.2e}", max_err);
+    }
+
+    #[test]
+    fn test_ternary_swiglu_finite_diff() {
+        let mut rng = Rng::from_seed(209);
+        let seq = 4;
+        let dim = 8;
+        let eps = 3e-3f32;
+        let x: Vec<f32> = (0..seq * dim).map(|_| rng.next_normal()).collect();
+        let dy: Vec<f32> = (0..seq * dim).map(|_| rng.next_normal()).collect();
+        let mut swi = TernarySwiGLUFFN::new(dim, 12, &mut rng);
+        let (_, cache) = swi.forward(&x, seq);
+        let dx = swi.backward(&dy, &cache, seq);
+        let mut num_dx = vec![0.0f32; x.len()];
+        for i in 0..x.len() {
+            let mut xp = x.clone();
+            let mut xm = x.clone();
+            xp[i] += eps;
+            xm[i] -= eps;
+            let h = (xp[i] as f64) - (xm[i] as f64);
+            let (yp, _) = swi.forward(&xp, seq);
+            let (ym, _) = swi.forward(&xm, seq);
+            let lp: f64 = yp.iter().zip(dy.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+            let lm: f64 = ym.iter().zip(dy.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+            num_dx[i] = ((lp - lm) / h) as f32;
+        }
+        let err = vec_rel_l2(&dx, &num_dx);
+        println!("TernarySwiGLUFFN dx rel_l2 = {:.2e}", err);
+        assert!(err < 1e-4, "TernarySwiGLUFFN dx rel_l2 = {:.2e}", err);
+    }
+
+    #[test]
+    fn test_birkhoff_mhc2_finite_diff() {
+        let mut rng = Rng::from_seed(314);
+        let seq = 4;
+        let dim = 8;
+        let eps = 2e-3f32;
+        let h_a: Vec<f32> = (0..seq * dim).map(|_| rng.next_normal()).collect();
+        let h_b: Vec<f32> = (0..seq * dim).map(|_| rng.next_normal()).collect();
+        let w_dir: Vec<f32> = (0..seq * dim).map(|_| rng.next_normal()).collect();
+        let dha_out: Vec<f32> = (0..seq * dim).map(|_| rng.next_normal()).collect();
+        let dhb_out: Vec<f32> = (0..seq * dim).map(|_| rng.next_normal()).collect();
+
+        let mut mhc = BirkhoffMHC2::new(dim, 0);
+        // Combine pre-read + mock delta(x_in) = (x_in * w_dir) + mix to test full forward/backward
+        let eval_loss = |g: &BirkhoffMHC2, ha: &[f32], hb: &[f32]| -> f64 {
+            let x_in = g.forward_pre(ha, hb, seq);
+            let delta: Vec<f32> = x_in.iter().zip(w_dir.iter()).map(|(&a, &b)| a * b).collect();
+            let (oa, ob, _) = g.forward_mix(ha, hb, &delta, seq);
+            let la: f64 = oa.iter().zip(dha_out.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+            let lb: f64 = ob.iter().zip(dhb_out.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+            la + lb
+        };
+
+        mhc.zero_grad();
+        let x_in = mhc.forward_pre(&h_a, &h_b, seq);
+        let delta: Vec<f32> = x_in.iter().zip(w_dir.iter()).map(|(&a, &b)| a * b).collect();
+        let (_, _, cache) = mhc.forward_mix(&h_a, &h_b, &delta, seq);
+        // Check Birkhoff doubly-stochastic invariant
+        for &p in &cache.p {
+            assert!(p > 0.0 && p < 1.0);
+            assert!(((p + (1.0 - p)) - 1.0).abs() < 1e-6);
+        }
+        let (mut dha, mut dhb, d_delta) = mhc.backward_mix(&dha_out, &dhb_out, &cache, seq);
+        let dx_in: Vec<f32> = d_delta.iter().zip(w_dir.iter()).map(|(&a, &b)| a * b).collect();
+        mhc.backward_pre(&dx_in, &cache, seq, &mut dha, &mut dhb);
+
+        let mut num_ha = vec![0.0f32; h_a.len()];
+        let mut num_hb = vec![0.0f32; h_b.len()];
+        for i in 0..h_a.len() {
+            let mut ap = h_a.clone(); let mut am = h_a.clone();
+            ap[i] += eps; am[i] -= eps;
+            num_ha[i] = ((eval_loss(&mhc, &ap, &h_b) - eval_loss(&mhc, &am, &h_b)) / ((ap[i] as f64) - (am[i] as f64))) as f32;
+            let mut bp = h_b.clone(); let mut bm = h_b.clone();
+            bp[i] += eps; bm[i] -= eps;
+            num_hb[i] = ((eval_loss(&mhc, &h_a, &bp) - eval_loss(&mhc, &h_a, &bm)) / ((bp[i] as f64) - (bm[i] as f64))) as f32;
+        }
+        let mut num_res = vec![0.0f32; dim];
+        let mut num_pre = vec![0.0f32; dim];
+        let mut num_post = vec![0.0f32; dim];
+        for d in 0..dim {
+            let orig = mhc.res_logit[d];
+            mhc.res_logit[d] = orig + eps; let lp = eval_loss(&mhc, &h_a, &h_b);
+            mhc.res_logit[d] = orig - eps; let lm = eval_loss(&mhc, &h_a, &h_b);
+            mhc.res_logit[d] = orig;
+            num_res[d] = ((lp - lm) / (((orig + eps) as f64) - ((orig - eps) as f64))) as f32;
+
+            let orig = mhc.pre_logit[d];
+            mhc.pre_logit[d] = orig + eps; let lp = eval_loss(&mhc, &h_a, &h_b);
+            mhc.pre_logit[d] = orig - eps; let lm = eval_loss(&mhc, &h_a, &h_b);
+            mhc.pre_logit[d] = orig;
+            num_pre[d] = ((lp - lm) / (((orig + eps) as f64) - ((orig - eps) as f64))) as f32;
+
+            let orig = mhc.post_logit[d];
+            mhc.post_logit[d] = orig + eps; let lp = eval_loss(&mhc, &h_a, &h_b);
+            mhc.post_logit[d] = orig - eps; let lm = eval_loss(&mhc, &h_a, &h_b);
+            mhc.post_logit[d] = orig;
+            num_post[d] = ((lp - lm) / (((orig + eps) as f64) - ((orig - eps) as f64))) as f32;
+        }
+        let e_ha = vec_rel_l2(&dha, &num_ha);
+        let e_hb = vec_rel_l2(&dhb, &num_hb);
+        let e_res = vec_rel_l2(&mhc.dres_logit, &num_res);
+        let e_pre = vec_rel_l2(&mhc.dpre_logit, &num_pre);
+        let e_post = vec_rel_l2(&mhc.dpost_logit, &num_post);
+        let max_e = e_ha.max(e_hb).max(e_res).max(e_pre).max(e_post);
+        println!(
+            "BirkhoffMHC2 finite-diff rel_l2: ha={:.2e} hb={:.2e} res={:.2e} pre={:.2e} post={:.2e} max={:.2e}",
+            e_ha, e_hb, e_res, e_pre, e_post, max_e
+        );
+        assert!(max_e < 1e-4, "BirkhoffMHC2 finite-diff failed: max_e={:.2e}", max_e);
     }
 }

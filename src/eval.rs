@@ -1,5 +1,5 @@
 use crate::benchmark::{decode, grade_answer, BenchmarkSuite, Example, SkillKind};
-use crate::kernels::packed_ternary_matvec;
+use crate::kernels::packed_ternary_matvec_into;
 use crate::models::TernaryModel;
 use crate::rng::Rng;
 use std::time::Instant;
@@ -112,25 +112,40 @@ pub fn evaluate_retention(model: &TernaryModel, retention: &[Example]) -> f64 {
     evaluate_retention_full(model, retention).0
 }
 
-/// Measure real CPU inference tokens/sec using packed 1.58-bit ternary matvecs (zero float multiplies).
+/// Measure real CPU inference tokens/sec using packed 1.58-bit ternary matvecs (zero float multiplies)
+/// with a zero-allocation scratchpad arena inside the inner token decode loop (Track #40).
 pub fn benchmark_cpu_throughput(model: &TernaryModel) -> f64 {
     let packed_layers = model.pack_all_ternary();
     let n_tokens = 200usize;
+    let max_rows = packed_layers
+        .iter()
+        .map(|pl| pl.rows)
+        .max()
+        .unwrap_or(model.d_model)
+        .max(model.d_model);
+    let max_cols = packed_layers
+        .iter()
+        .map(|pl| pl.cols)
+        .max()
+        .unwrap_or(model.d_model)
+        .max(model.d_model);
     let mut x = vec![0.25f32; model.d_model];
+    let alt_in = vec![0.1f32; max_cols];
+    let mut out_arena = vec![0.0f32; max_rows];
+    let loops = model.n_loops.max(1);
     let t0 = Instant::now();
     for step in 0..n_tokens {
         // Simulate single-token decode across all packed ternary projections (with n_loops factor)
-        let loops = model.n_loops.max(1);
         for _ in 0..loops {
             for pl in &packed_layers {
+                let out_slice = &mut out_arena[..pl.rows];
                 if pl.cols == x.len() {
-                    let y = packed_ternary_matvec(&x, pl);
-                    if y.len() == x.len() {
-                        x[0] = (y[0] + (step as f32) * 1e-4).tanh();
+                    packed_ternary_matvec_into(&x, pl, out_slice);
+                    if pl.rows == x.len() {
+                        x[0] = (out_slice[0] + (step as f32) * 1e-4).tanh();
                     }
                 } else {
-                    let tmp = vec![0.1f32; pl.cols];
-                    let _ = packed_ternary_matvec(&tmp, pl);
+                    packed_ternary_matvec_into(&alt_in[..pl.cols], pl, out_slice);
                 }
             }
         }

@@ -31,6 +31,21 @@ fn append_exp_tsv(line: &str) {
     writeln!(f, "{}", line).expect("write experiments.tsv");
 }
 
+
+fn wsd_lr(base_lr: f32, step: usize, total_steps: usize) -> f32 {
+    let warmup = (total_steps / 10).max(2);
+    let stable_end = ((total_steps as f32) * 0.75) as usize;
+    if step < warmup {
+        base_lr * ((step + 1) as f32 / warmup as f32)
+    } else if step < stable_end {
+        base_lr
+    } else {
+        let p = (step - stable_end) as f32 / (total_steps - stable_end).max(1) as f32;
+        let cos = 0.5 * (1.0 + (std::f32::consts::PI * p).cos());
+        base_lr * (0.05 + 0.95 * cos)
+    }
+}
+
 fn cosine_lr(base_lr: f32, step: usize, total_steps: usize) -> f32 {
     let warmup = (total_steps / 10).max(2);
     if step < warmup {
@@ -319,7 +334,7 @@ fn run_scale_train(
             let idx = rng.range_usize(0, pool.len());
             batch.push(&pool[idx]);
         }
-        let lr = cosine_lr(lr_base, step, total_steps);
+        let lr = if tag.contains("wsd") { wsd_lr(lr_base, step, total_steps) } else { cosine_lr(lr_base, step, total_steps) };
         let (loss, _) = train_batch_step(&mut model, &mut opt, &batch, lr, 0.005);
         loss_ema = 0.96 * loss_ema + 0.04 * loss;
         completed_steps = step + 1;

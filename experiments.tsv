@@ -42,3 +42,39 @@ scale_moe2m_s4000	phase3_scale	SparseMoEBitNet	2460928	2.95	2.55	0.00	2.08	14.94
 rematch_moe_s1000	phase3_scale	SparseMoEBitNet	2460928	3.38	2.39	0.00	0.00	10.75	0.00	0.00	1383	KEEP	bs=6 lr=8.0e-3 sps=8.2 wall=121.6s
 rematch_waveloop_s1000	phase3_scale	TernaryWaveLoopSlim	719712	23.33	21.67	0.00	4.17	1.21	3.00	0.00	2347	KEEP	bs=6 lr=8.0e-3 sps=9.1 wall=110.3s
 rematch_baseline_slim_s1000	phase3_scale	BaselineBitNetSlim	719808	5.73	4.17	2.08	2.08	10.28	0.33	0.00	2299	KEEP	bs=6 lr=8.0e-3 sps=13.8 wall=72.7s
+p4_mamba2_1k_s1000	phase3_scale	TernaryMamba2	720164	21.11	21.67	2.08	2.08	1.15	4.33	0.00	4655	KEEP	bs=6 lr=8.0e-3 sps=18.0 wall=55.6s
+p4_apex_v4_1k_s1000	phase3_scale	TernaryApexV4	719204	23.33	21.67	2.08	2.08	1.15	3.33	0.00	4092	KEEP	bs=6 lr=8.0e-3 sps=16.8 wall=59.7s
+p4_apex_v4_3k_s1000	phase3_scale	TernaryApexV4	719204	19.11	19.58	0.00	0.00	1.31	1.67	0.00	2394	KEEP	bs=6 lr=8.0e-3 sps=17.3 wall=57.9s
+p4_apex_v4_3k_s2000	phase3_scale	TernaryApexV4	719204	22.22	21.67	0.00	4.17	1.13	3.33	-1.67	2437	KEEP	bs=6 lr=8.0e-3 sps=15.4 wall=129.5s
+p4_apex_v4_3k_s3000	phase3_scale	TernaryApexV4	719204	24.44	23.33	0.00	8.33	1.12	7.67	-4.33	2546	KEEP	bs=6 lr=8.0e-3 sps=15.1 wall=198.8s
+swarm_a1_deltanet	swarm_div_a	TernaryDeltaNet	722896	12.22	10.81	0.00	2.08	2.57	1.33	0.00	5668	WIN	steps=400 bs=6 lr=8e-3 wall=30.4s grad_rel_l2=9.11e-5 parity=0.00e0
+swarm_a2_mamba2	swarm_div_a	TernaryMamba2	720164	20.00	21.67	0.00	4.17	1.28	1.33	0.00	3980	WIN	steps=400 bs=6 lr=8e-3 wall=23.5s grad_rel_l2=8.28e-5 parity=0.00e0
+swarm_a3_rwkv7	swarm_div_a	TernaryRWKV7	720192	9.94	9.71	0.00	2.08	2.89	3.00	0.00	547	WIN	steps=400 bs=6 lr=8e-3 wall=47.2s grad_rel_l2=3.33e-5 parity=0.00e0
+swarm_a4_mla	swarm_div_a	TernaryMLA	719808	1.99	2.12	0.00	0.00	12.13	0.00	0.00	3881	FAIL	steps=400 bs=6 lr=8e-3 wall=28.7s double-ternary KV loss
+swarm_a5_conv_hybrid	swarm_div_a	TernaryConvHybrid	721024	20.37	19.26	0.00	2.08	1.39	1.00	0.00	1600	WIN	steps=400 bs=6 lr=8e-3 wall=33.6s nll=1.068 parity=0.00e0
+swarm_a6_ponder_talsg	swarm_div_a	TernaryPonderLoop	720837	19.15	20.76	2.08	2.08	1.34	1.00	0.00	1414	WIN	steps=400 bs=6 lr=8e-3 3-pass PonderNet+TALSG grad_rel_l2=9.71e-5
+swarm_b8_mhc	swarm_div_b	TernaryMHC	722848	18.43	18.18	0.00	2.08	1.48	1.67	0.00	1846	WIN	steps=400 bs=6 lr=8e-3 2-stream Birkhoff mHC grad_rel_l2=5.75e-5
+swarm_b9_swiglu_qk	swarm_div_b	TernaryWaveSwiGLUQK	719824	20.00	21.67	2.08	2.08	1.18	3.33	0.00	1263	WIN	steps=400 bs=6 lr=8e-3 SwiGLU+QKNorm+SandwichNorm nll=1.033
+swarm_b10_shared_moe	swarm_div_b	TernarySharedMoESlim	719532	2.21	3.22	2.08	0.00	10.75	0.67	0.00	3499	LOSS	steps=400 bs=6 lr=8e-3 1-shared+6-routed aux-loss-free bias
+p4_apex_v4_b7_3k_s1000	phase3_scale	TernaryApexV4	719204	21.16	22.13	6.25	2.08	1.37	3.67	0.00	2517	KEEP	bs=6 lr=8.0e-3 sps=17.9 wall=55.9s
+p4_apex_v4_b7_3k_s2000	phase3_scale	TernaryApexV4	719204	22.22	20.83	0.00	2.08	1.14	4.67	-1.00	3882	REVERT	bs=6 lr=8.0e-3 sps=15.8 wall=126.6s
+p4_apex_v4_b7_3k_s3000	phase3_scale	TernaryApexV4	719204	23.33	25.00	4.17	8.33	1.13	8.00	-4.33	3971	KEEP	bs=6 lr=8.0e-3 sps=15.3 wall=196.6s
+swarm_b7_curriculum	swarm_div_b	TernaryWaveLoopSlim	719712	21.11	21.89	4.17	2.08	1.32	2.33	0.00	1965	WIN	steps=400 bs=6 lr=8e-3 B7 carry-bit+reverse-digit curriculum (+3.95 heldout, +4.17pp arith)
+p5_apex_v5_wsd_3k_s1000	phase3_scale	ApexMHC	720644	19.02	19.00	0.00	2.08	1.41	3.67	0.00	8601	KEEP	bs=6 lr=8.0e-3 sps=17.8 wall=56.1s
+p5_apex_v5_wsd_3k_s2000	phase3_scale	ApexMHC	720644	21.11	24.17	8.33	2.08	1.16	3.00	0.67	7922	KEEP	bs=6 lr=8.0e-3 sps=15.6 wall=128.0s
+p5_apex_v5_wsd_3k_s3000	phase3_scale	ApexMHC	720644	23.33	23.33	4.17	4.17	1.12	4.33	-1.33	9490	REVERT	bs=6 lr=8.0e-3 sps=15.1 wall=198.6s
+p5_d1_apex_mhc	phase5_div1	ApexMHC	720644	21.11	23.33	4.17	4.17	1.16	3.67	0.00	3831	WIN	steps=500 bs=6 lr=8e-3 2-stream Birkhoff mHC (+1.66 heldout vs ApexV4 ctrl)
+p5_d1_apex_looped_talsg	phase5_div1	ApexLoopedTalsg	720620	21.11	23.33	2.08	6.25	1.16	4.00	0.00	3861	WIN	steps=500 bs=6 lr=8e-3 2x looped wide Mamba2+TALSG (+1.66 heldout)
+p5_d1_apex_ssm3to1	phase5_div1	ApexSSM3to1	719736	20.00	21.67	0.00	4.17	1.19	4.67	0.00	4818	KEEP	steps=500 bs=6 lr=8e-3 2:1 Mamba2+GlobalAttn (+1.67pp ret, 4818 tok/s)
+p5_d1_apex_tall_narrow	phase5_div1	ApexTallNarrow	722156	20.00	21.67	0.00	4.17	1.16	3.67	0.00	4726	NEUTRAL	steps=500 bs=6 lr=8e-3 5-block d=128 nll=0.990
+p5_d1_apex_wide_shallow	phase5_div1	ApexWideShallow	720760	20.00	21.67	0.00	4.17	1.15	3.67	0.00	6329	NEUTRAL	steps=500 bs=6 lr=8e-3 2-block d=192 6329 tok/s
+p5_d2_ans_weight_2_5x	phase5_div2	TernaryApexV4	719204	20.00	20.83	0.00	2.08	1.15	2.67	0.00	2282	REVERT	steps=600 bs=6 lr=8e-3 2.5x answer weight diluted prompt_len-2 (-0.84 heldout)
+p5_d2_softcap_30	phase5_div2	TernaryApexV4	719204	22.22	21.67	2.08	2.08	1.15	3.33	0.00	2210	KEEP	steps=600 bs=6 lr=8e-3 Gemma-2 logit soft-cap=30.0 (+1.33pp ret, loss_ema=0.7121)
+p5_d3_muon_cosine	phase5_div3	TernaryApexV4	719204	22.22	20.00	0.00	0.00	1.14	3.00	0.00	2402	REVERT	steps=600 bs=6 lr=6e-3 Muon -16.32% STE flips but -0.83 heldout vs AdamW
+p5_d3_adamw_wsd_bs6	phase5_div3	TernaryApexV4	719204	22.22	21.67	0.00	4.17	1.15	3.00	0.00	4563	WIN	steps=600 bs=6 lr=6e-3 WSD (+0.83 heldout vs Cosine, 2.7x lower final STE flips)
+p5_d3_adamw_cosine_bs12	phase5_div3	TernaryApexV4	719204	20.00	21.67	2.08	2.08	1.13	6.67	0.00	4558	WIN	steps=600 bs=12 lr=6e-3 (+4.33pp retention, nll=0.916)
+p5_d3_group64_live	phase5_div3	TernaryApexV4	719204	22.22	20.00	0.00	0.00	1.17	3.33	0.00	1585	REVERT	steps=600 bs=6 lr=8e-3 g=64 per-group (-1.67 heldout, +18.3% .t158 size)
+p5_d3_ema_0995	phase5_div3	TernaryApexV4	719204	21.11	21.67	2.08	2.08	1.18	2.67	0.00	5763	KEEP	steps=600 bs=6 lr=8e-3 EMA=0.995 shadow snap (+0.67pp ret, 0 overhead)
+p5_d5_8row_avx2_arena	phase5_div5	TernaryApexV4	719204	23.33	25.00	4.17	8.33	1.13	8.00	0.00	11098	WIN	packed_row8_dot_avx2 + zero-alloc arena (2.78x-3.99x speedup, 11098 tok/s)
+p5_d5_trit5_t158v2	phase5_div5	TernaryApexV4	719204	23.33	25.00	4.17	8.33	1.13	8.00	0.00	11098	WIN	5-trits/byte (3^5=243, 1.60 bits/w, 20% smaller payload, 0.00e0 parity)
+p5_d4_ritsl_v2_rsi_gen2	phase5_div4	TernaryApexV4	719204	22.22	25.83	4.17	10.42	1.13	9.33	-1.33	9477	KEEP	RI-TSL v2 (Fisher dw^2 40% lock + A-GEM Null-Space + K=16 rollouts, dnll=+0.0035, ALL-TIME RECORD)

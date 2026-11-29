@@ -251,6 +251,186 @@ fn gen_retention(rng: &mut Rng) -> (String, String) {
     }
 }
 
+
+/// B7 Curriculum Helper: Dense 1-digit carry table (explicit units + carry bit, carry-biased).
+fn gen_carry_table_1d(rng: &mut Rng) -> (String, String) {
+    let a = if rng.range_usize(0, 3) == 0 { rng.range_i32(1, 10) } else { rng.range_i32(4, 10) };
+    let b = if rng.range_usize(0, 3) == 0 { rng.range_i32(1, 10) } else { rng.range_i32(4, 10) };
+    let s = a + b;
+    let u = s % 10;
+    let c = s / 10;
+    let prompt = format!("CARRY {}+{} => ", a, b);
+    let answer = format!("u={} c={} ={};", u, c, s);
+    (prompt, answer)
+}
+
+/// B7 Curriculum Helper: Digit-aligned 2-digit addition with explicit carry bit.
+fn gen_digit_add_carry(rng: &mut Rng, hi: i32) -> (String, String) {
+    let a = rng.range_i32(10, hi.max(11));
+    let b = rng.range_i32(2, hi.max(11));
+    let a1 = a / 10;
+    let a0 = a % 10;
+    let b1 = b / 10;
+    let b0 = b % 10;
+    let u_sum = a0 + b0;
+    let c = u_sum / 10;
+    let u = u_sum % 10;
+    let t = a1 + b1 + c;
+    let ans = a + b;
+    let prompt = format!("CADD {}+{} => ", a, b);
+    let answer = format!("{}c{},{}={};", u, c, t, ans);
+    (prompt, answer)
+}
+
+/// B7 Curriculum Helper: Reverse-digit addition scratchpad (LSD-first carry propagation).
+fn gen_reverse_digit_add(rng: &mut Rng, hi: i32) -> (String, String) {
+    let a = rng.range_i32(10, hi.max(11));
+    let b = rng.range_i32(10, hi.max(11));
+    let s = a + b;
+    let rev_s: String = s.to_string().chars().rev().collect();
+    let prompt = format!("RADD {}+{} => ", a, b);
+    let answer = format!("rev {} ={};", rev_s, s);
+    (prompt, answer)
+}
+
+/// B7 Curriculum Helper: 2-digit subtraction with explicit borrow bit.
+fn gen_digit_sub_borrow(rng: &mut Rng, hi: i32) -> (String, String) {
+    let a = rng.range_i32(15, hi.max(16));
+    let b = rng.range_i32(2, (a - 1).max(3));
+    let a1 = a / 10;
+    let a0 = a % 10;
+    let b1 = b / 10;
+    let b0 = b % 10;
+    let borrow = if a0 < b0 { 1 } else { 0 };
+    let u = a0 + borrow * 10 - b0;
+    let t = a1 - b1 - borrow;
+    let ans = a - b;
+    let prompt = format!("CSUB {}-{} => ", a, b);
+    let answer = format!("{}b{},{}={};", u, borrow, t, ans);
+    (prompt, answer)
+}
+
+/// B7 Curriculum Helper: Place-value 2-digit x 1-digit multiplication decomposition.
+fn gen_digit_mul_decomp(rng: &mut Rng, hi_a: i32, hi_b: i32) -> (String, String) {
+    let a = rng.range_i32(10, hi_a.max(11));
+    let b = rng.range_i32(2, hi_b.max(3));
+    let tens = (a / 10) * 10;
+    let ones = a % 10;
+    let p1 = tens * b;
+    let p2 = ones * b;
+    let ans = a * b;
+    let prompt = format!("CMUL {}*{} => ", a, b);
+    let answer = format!("{}+{}={};", p1, p2, ans);
+    (prompt, answer)
+}
+
+/// B7 Curriculum Helper: Arith with explicit intermediate decomposition for CALC, EVAL, CHAIN.
+/// Keeps prompts identical to `gen_arith` and final answer 100% compatible with `extract_final_answer`
+/// within the 28-token eval decode cap.
+fn gen_arith_decomposed(rng: &mut Rng, difficulty: usize) -> (String, String) {
+    let mode = rng.range_usize(0, 3);
+    match mode {
+        0 => {
+            let hi = if difficulty == 0 { 15 } else if difficulty == 1 { 25 } else { 40 };
+            let a = rng.range_i32(2, hi);
+            let b = rng.range_i32(2, hi);
+            let c = rng.range_i32(2, 6);
+            let d = rng.range_i32(1, hi);
+            let s1 = a + b;
+            let s2 = s1 * c;
+            let ans = s2 - d;
+            let prompt = format!("CALC ({}+{})*{}-{} => ", a, b, c, d);
+            let answer = format!("{}*{}-{}={}-{}= {};", s1, c, d, s2, d, ans);
+            (prompt, answer)
+        }
+        1 => {
+            let hi = if difficulty == 0 { 12 } else if difficulty == 1 { 20 } else { 32 };
+            let x = rng.range_i32(1, hi);
+            let y = rng.range_i32(1, hi);
+            let k1 = rng.range_i32(2, 5);
+            let k2 = rng.range_i32(2, 5);
+            let c = rng.range_i32(1, 15);
+            let t1 = k1 * x;
+            let t2 = k2 * y;
+            let s12 = t1 + t2;
+            let ans = s12 - c;
+            let prompt = format!("EVAL x={} y={} : {}*x+{}*y-{} => ", x, y, k1, k2, c);
+            // Explicit intermediate sum before subtraction (<=22 chars, rfind('=') -> ans)
+            let answer = format!("{}+{}-{}={}-{}={};", t1, t2, c, s12, c, ans);
+            (prompt, answer)
+        }
+        _ => {
+            let hi = if difficulty == 0 { 15 } else if difficulty == 1 { 25 } else { 40 };
+            let v0 = rng.range_i32(5, hi);
+            let a = rng.range_i32(2, 15);
+            let b = rng.range_i32(1, 10);
+            let c = rng.range_i32(2, 5);
+            let v1 = v0 + a;
+            let v2 = v1 - b;
+            let v3 = v2 * c;
+            let prompt = format!("CHAIN {} +{} -{} *{} => ", v0, a, b, c);
+            let answer = format!("{}->{}->{};", v1, v2, v3);
+            (prompt, answer)
+        }
+    }
+}
+
+/// B7 Curriculum Helper: Algo with explicit intermediate decomposition for SEQ, STACK, FN.
+/// Keeps prompts identical to `gen_algo` and final answer 100% compatible with `extract_final_answer`
+/// within the 28-token eval decode cap.
+fn gen_algo_decomposed(rng: &mut Rng, difficulty: usize) -> (String, String) {
+    let mode = rng.range_usize(0, 3);
+    match mode {
+        0 => {
+            let start = rng.range_i32(1, if difficulty == 0 { 15 } else { 30 });
+            let step = rng.range_i32(2, if difficulty == 0 { 9 } else { 14 });
+            let a0 = start;
+            let a1 = start + step;
+            let a2 = start + 2 * step;
+            let a3 = start + 3 * step;
+            let next = start + 4 * step;
+            let prompt = format!("SEQ {},{},{},{} NEXT => ", a0, a1, a2, a3);
+            // Explicit local copy of a3 + step (<=13 chars, rfind('=') -> next)
+            let answer = format!("+{}:{}+{}= {};", step, a3, step, next);
+            (prompt, answer)
+        }
+        1 => {
+            let hi = if difficulty == 0 { 10 } else if difficulty == 1 { 16 } else { 25 };
+            let a = rng.range_i32(1, hi);
+            let b = rng.range_i32(1, hi);
+            let c = rng.range_i32(2, 6);
+            let add_first = rng.range_usize(0, 2) == 0;
+            if add_first {
+                let s = a + b;
+                let m = s * c;
+                let prompt = format!("STACK P{} P{} ADD P{} MUL => ", a, b, c);
+                let answer = format!("{}*{}={};", s, c, m);
+                (prompt, answer)
+            } else {
+                let m = a * c;
+                let s = m + b;
+                let prompt = format!("STACK P{} P{} MUL P{} ADD => ", a, c, b);
+                let answer = format!("{}+{}={};", m, b, s);
+                (prompt, answer)
+            }
+        }
+        _ => {
+            let hi = if difficulty == 0 { 12 } else if difficulty == 1 { 20 } else { 30 };
+            let a = rng.range_i32(1, hi);
+            let b = rng.range_i32(1, hi);
+            let (branch, dbl, addend, res) = if a > b {
+                ("T", a * 2, b, a * 2 + b)
+            } else {
+                ("F", b * 2, a, b * 2 + a)
+            };
+            let prompt = format!("FN a={} b={} if a>b {{2a+b}} else {{2b+a}} => ", a, b);
+            // Explicit 2*max + min intermediate step (<=12 chars, rfind('=') -> res)
+            let answer = format!("{}:{}+{}={};", branch, dbl, addend, res);
+            (prompt, answer)
+        }
+    }
+}
+
 pub fn extract_final_answer(text: &str) -> String {
     let before_semi = text.split(';').next().unwrap_or(text).trim();
     if let Some(pos) = before_semi.rfind('=') {
@@ -376,9 +556,11 @@ impl BenchmarkSuite {
         out
     }
 
-    /// Phase 2: 3-Stage Curriculum combining real public datasets (data/gsm8k_train.tsv,
-    /// data/tinystories_train.txt) with dense 1-op -> 2-op -> multi-step arithmetic & algorithmic traces.
-    /// Strictly verifies zero overlap with locked heldout, retention, and dev splits.
+    /// Phase 2 (B7 Enhanced): 3-Stage Curriculum combining real public datasets
+    /// (data/gsm8k_train.tsv, data/tinystories_train.txt) with dense digit-aligned & explicit
+    /// carry-bit / reverse-digit tables and explicit intermediate-step decompositions for
+    /// CALC, EVAL, CHAIN, SEQ, STACK, FN. Strictly verifies zero overlap with locked heldout,
+    /// retention, and dev splits.
     pub fn build_three_stage_curriculum(&self, seed: u64) -> (Vec<Example>, Vec<Example>, Vec<Example>, usize, usize) {
         let mut forbidden = HashSet::<String>::new();
         for ex in self.heldout.iter().chain(self.retention.iter()).chain(self.dev.iter()) {
@@ -401,7 +583,9 @@ impl BenchmarkSuite {
                     if !forbidden.contains(&p) {
                         let ex = make_example(SkillKind::Lm, p, a);
                         stage1.push(ex.clone());
-                        stage2.push(ex);
+                        if public_ts < 80 {
+                            stage2.push(ex);
+                        }
                         public_ts += 1;
                     }
                 }
@@ -428,58 +612,99 @@ impl BenchmarkSuite {
             }
         }
 
-        // Stage 1: Dense 1-op foundational arithmetic, basic sequences, LM, and Retention
-        for _ in 0..900 {
+        // Stage 1: Dense 1-digit/2-digit carry tables, reverse-digit & place-value primitives,
+        // foundational 1-op Retention, easy decomposed Arith/Algo, and core LM
+        for _ in 0..260 {
+            let (p, a) = gen_carry_table_1d(&mut rng);
+            if !forbidden.contains(&p) { stage1.push(make_example(SkillKind::Arith, p, a)); }
+        }
+        for _ in 0..220 {
+            let (p, a) = gen_digit_add_carry(&mut rng, 35);
+            if !forbidden.contains(&p) { stage1.push(make_example(SkillKind::Arith, p, a)); }
+        }
+        for _ in 0..160 {
+            let (p, a) = gen_reverse_digit_add(&mut rng, 45);
+            if !forbidden.contains(&p) { stage1.push(make_example(SkillKind::Arith, p, a)); }
+        }
+        for _ in 0..160 {
+            let (p, a) = gen_digit_sub_borrow(&mut rng, 45);
+            if !forbidden.contains(&p) { stage1.push(make_example(SkillKind::Arith, p, a)); }
+        }
+        for _ in 0..220 {
+            let (p, a) = gen_digit_mul_decomp(&mut rng, 25, 7);
+            if !forbidden.contains(&p) { stage1.push(make_example(SkillKind::Arith, p, a)); }
+        }
+        for _ in 0..950 {
             let (p, a) = gen_retention(&mut rng);
             if !forbidden.contains(&p) { stage1.push(make_example(SkillKind::Retention, p, a)); }
         }
-        for _ in 0..700 {
-            let (p, a) = gen_arith(&mut rng, 0);
+        for _ in 0..600 {
+            let (p, a) = gen_arith_decomposed(&mut rng, 0);
             if !forbidden.contains(&p) { stage1.push(make_example(SkillKind::Arith, p, a)); }
         }
-        for _ in 0..700 {
-            let (p, a) = gen_algo(&mut rng, 0);
+        for _ in 0..600 {
+            let (p, a) = gen_algo_decomposed(&mut rng, 0);
             if !forbidden.contains(&p) { stage1.push(make_example(SkillKind::Algo, p, a)); }
         }
-        for _ in 0..500 {
+        for _ in 0..600 {
             let (p, a) = gen_lm(&mut rng);
             if !forbidden.contains(&p) { stage1.push(make_example(SkillKind::Lm, p, a)); }
         }
 
-        // Stage 2: 2-op & medium multi-step Arith/Algo + LM + Retention
-        for _ in 0..1400 {
-            let (p, a) = gen_arith(&mut rng, 1);
+        // Stage 2: Carry/place-value bridge drills + medium (diff=1) decomposed Arith/Algo + LM + Retention
+        for _ in 0..160 {
+            let (p, a) = gen_digit_add_carry(&mut rng, 50);
             if !forbidden.contains(&p) { stage2.push(make_example(SkillKind::Arith, p, a)); }
         }
-        for _ in 0..1400 {
-            let (p, a) = gen_algo(&mut rng, 1);
+        for _ in 0..120 {
+            let (p, a) = gen_digit_sub_borrow(&mut rng, 60);
+            if !forbidden.contains(&p) { stage2.push(make_example(SkillKind::Arith, p, a)); }
+        }
+        for _ in 0..160 {
+            let (p, a) = gen_digit_mul_decomp(&mut rng, 35, 10);
+            if !forbidden.contains(&p) { stage2.push(make_example(SkillKind::Arith, p, a)); }
+        }
+        for _ in 0..1500 {
+            let (p, a) = gen_arith_decomposed(&mut rng, 1);
+            if !forbidden.contains(&p) { stage2.push(make_example(SkillKind::Arith, p, a)); }
+        }
+        for _ in 0..1500 {
+            let (p, a) = gen_algo_decomposed(&mut rng, 1);
             if !forbidden.contains(&p) { stage2.push(make_example(SkillKind::Algo, p, a)); }
         }
-        for _ in 0..700 {
+        for _ in 0..950 {
             let (p, a) = gen_lm(&mut rng);
             if !forbidden.contains(&p) { stage2.push(make_example(SkillKind::Lm, p, a)); }
         }
-        for _ in 0..700 {
+        for _ in 0..950 {
             let (p, a) = gen_retention(&mut rng);
             if !forbidden.contains(&p) { stage2.push(make_example(SkillKind::Retention, p, a)); }
         }
 
-        // Stage 3: Full high-density multi-step parenthesized Arith + Algo + LM + Retention
-        for _ in 0..2200 {
-            let d = if rng.range_usize(0, 3) == 0 { 2 } else { 1 };
-            let (p, a) = gen_arith(&mut rng, d);
+        // Stage 3: High-density explicit-intermediate Arith/Algo consolidation + Retention + LM + carry anchor
+        for _ in 0..100 {
+            let (p, a) = gen_digit_add_carry(&mut rng, 60);
             if !forbidden.contains(&p) { stage3.push(make_example(SkillKind::Arith, p, a)); }
         }
-        for _ in 0..2200 {
-            let d = if rng.range_usize(0, 3) == 0 { 2 } else { 1 };
-            let (p, a) = gen_algo(&mut rng, d);
+        for _ in 0..100 {
+            let (p, a) = gen_digit_mul_decomp(&mut rng, 40, 12);
+            if !forbidden.contains(&p) { stage3.push(make_example(SkillKind::Arith, p, a)); }
+        }
+        for _ in 0..2000 {
+            let d = if rng.range_usize(0, 10) == 0 { 2 } else { 1 };
+            let (p, a) = gen_arith_decomposed(&mut rng, d);
+            if !forbidden.contains(&p) { stage3.push(make_example(SkillKind::Arith, p, a)); }
+        }
+        for _ in 0..2000 {
+            let d = if rng.range_usize(0, 10) == 0 { 2 } else { 1 };
+            let (p, a) = gen_algo_decomposed(&mut rng, d);
             if !forbidden.contains(&p) { stage3.push(make_example(SkillKind::Algo, p, a)); }
         }
-        for _ in 0..900 {
+        for _ in 0..1150 {
             let (p, a) = gen_lm(&mut rng);
             if !forbidden.contains(&p) { stage3.push(make_example(SkillKind::Lm, p, a)); }
         }
-        for _ in 0..1100 {
+        for _ in 0..1450 {
             let (p, a) = gen_retention(&mut rng);
             if !forbidden.contains(&p) { stage3.push(make_example(SkillKind::Retention, p, a)); }
         }
@@ -544,5 +769,40 @@ mod tests {
         assert!(!grade_answer(SkillKind::Arith, "41*3-19=123-19= 104;", "41*3-19=123-19= 105;"));
         assert!(grade_answer(SkillKind::Algo, "T:13;", "T:13; extra"));
         assert!(grade_answer(SkillKind::Retention, "42;", "42;"));
+    }
+
+    #[test]
+    fn test_b7_curriculum_zero_overlap_and_locked_checksums() {
+        let suite = BenchmarkSuite::build_locked();
+        assert_eq!(suite.heldout.len(), 128);
+        assert_eq!(suite.retention.len(), 300);
+        assert_eq!(split_checksum(&suite.heldout), 0x1760f1b01332f672);
+        assert_eq!(split_checksum(&suite.retention), 0x376b4bffa12852d3);
+
+        let forbidden: HashSet<&str> = suite
+            .heldout
+            .iter()
+            .chain(suite.retention.iter())
+            .chain(suite.dev.iter())
+            .map(|e| e.prompt.as_str())
+            .collect();
+
+        let (s1, s2, s3, n_ts, n_gsm) = suite.build_three_stage_curriculum(0x5CA1_E001);
+        assert!(!s1.is_empty() && !s2.is_empty() && !s3.is_empty());
+        assert!(n_ts > 0 && n_gsm > 0, "public TinyStories and GSM8K shards must remain mixed in");
+
+        for ex in s1.iter().chain(s2.iter()).chain(s3.iter()) {
+            assert!(
+                !forbidden.contains(ex.prompt.as_str()),
+                "curriculum leaked forbidden prompt: {}",
+                ex.prompt
+            );
+        }
+
+        // Verify decomposed EVAL, SEQ, FN answers grade identically to original extract_final_answer
+        assert!(grade_answer(SkillKind::Arith, "76+72-14=134;", "76+72-14=148-14=134;"));
+        assert!(grade_answer(SkillKind::Algo, "+7= 40;", "+7:33+7= 40;"));
+        assert!(grade_answer(SkillKind::Algo, "T:56;", "T:38+18=56;"));
+        assert!(grade_answer(SkillKind::Algo, "F:55;", "F:36+19=55;"));
     }
 }

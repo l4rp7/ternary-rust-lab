@@ -18,7 +18,7 @@
   },
   "gates": {
     "gradient_check_max_rel_err": 0.0001,
-    "gradient_check_status": "PASSED (12/12 cargo test --release, 0 compiler warnings, max grad rel_l2 = 8.36e-5, SIMD tail-safety verified, 0.00e0 .t158/.fp32 parity)",
+    "gradient_check_status": "PASSED (25/25 cargo test --release, 0 warnings, all layers & models < 1e-4 rel_l2, 0.00e0 .t158/.fp32 parity, exhaustive 243-state 5-trit pack, full 8-row SIMD tail safety)",
     "retention_max_drift_pp": 1.0,
     "strict_heldout_improvement": true
   },
@@ -76,7 +76,7 @@
       "description": "Pairs a shared 1.58-bit backbone and sparse ternary specialist residuals with a gradient-magnitude/Fisher-style sign-lock mask that freezes the top-p% retention-critical ternary signs during weight surgery and closed-loop RSI updates to bound retention drift below 1.0 pp."
     }
   ],
-  "phase": "phase_3a_rematch_active",
+  "phase": "phase_5_mega_swarm_completed",
   "winning_architecture": "TernaryWaveLoopSlim",
   "winning_params": 719712,
   "packed_weight_bytes": 298551,
@@ -170,6 +170,16 @@
       "status": "KEEP (matched-size control; TernaryWaveLoopSlim wins 5.20x on heldout at identical 0.72M params)"
     }
   },
-  "best_heldout_score": 21.67,
-  "peak_cpu_tok_per_sec": 2347
+  "best_heldout_score": 25.83,
+  "peak_cpu_tok_per_sec": 11098,
+  "best_architecture": "TernaryApexV4 + B7 + RI-TSL v2 Null-Space RSI (with 8-Row AVX2 Arena)",
+  "best_params": 719204,
+  "best_packed_bytes": 280371,
+  "best_algo_exact": 10.42,
+  "best_lm_ppl": 1.12,
+  "best_retention_n300": 9.33,
+  "best_retention_nll": 0.839,
+  "best_arith_exact": 8.33,
+  "peak_arith_exact_1k": 6.25,
+  "best_arith_architecture": "ApexMHC (TernaryApexV5) + B7 + WSD"
 }

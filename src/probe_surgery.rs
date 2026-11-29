@@ -34,20 +34,38 @@ pub fn run_probe(model: &TernaryModel, suite: &BenchmarkSuite) {
     // 2. Inspect raw ternary weight matrices (-1, 0, +1 distribution) & dead FFN neurons
     println!("--- Ternary Weight Matrix Stats (-1 / 0 / +1) & Dead Neurons ---");
     for (b_idx, b) in model.blocks.iter().enumerate() {
-        let (qn, qz, qp) = b.attn.wq.ternary_stats();
-        let (on, oz, op) = b.attn.wo.ternary_stats();
-        let qt = (qn + qz + qp).max(1) as f64;
-        let ot = (on + oz + op).max(1) as f64;
-        println!(
-            "Block {}: attn.wq [-1:{:.1}% 0:{:.1}% +1:{:.1}%] | attn.wo [-1:{:.1}% 0:{:.1}% +1:{:.1}%]",
-            b_idx,
-            100.0 * qn as f64 / qt,
-            100.0 * qz as f64 / qt,
-            100.0 * qp as f64 / qt,
-            100.0 * on as f64 / ot,
-            100.0 * oz as f64 / ot,
-            100.0 * op as f64 / ot,
-        );
+        if let Some(ref attn) = b.attn {
+            let (qn, qz, qp) = attn.wq.ternary_stats();
+            let (on, oz, op) = attn.wo.ternary_stats();
+            let qt = (qn + qz + qp).max(1) as f64;
+            let ot = (on + oz + op).max(1) as f64;
+            println!(
+                "Block {}: attn.wq [-1:{:.1}% 0:{:.1}% +1:{:.1}%] | attn.wo [-1:{:.1}% 0:{:.1}% +1:{:.1}%]",
+                b_idx,
+                100.0 * qn as f64 / qt,
+                100.0 * qz as f64 / qt,
+                100.0 * qp as f64 / qt,
+                100.0 * on as f64 / ot,
+                100.0 * oz as f64 / ot,
+                100.0 * op as f64 / ot,
+            );
+        }
+        if let Some(ref m2) = b.mamba2 {
+            let (in_n, in_z, in_p) = m2.in_proj.ternary_stats();
+            let (on, oz, op) = m2.out_proj.ternary_stats();
+            let it = (in_n + in_z + in_p).max(1) as f64;
+            let ot = (on + oz + op).max(1) as f64;
+            println!(
+                "Block {}: mamba2.in_proj [-1:{:.1}% 0:{:.1}% +1:{:.1}%] | mamba2.out_proj [-1:{:.1}% 0:{:.1}% +1:{:.1}%]",
+                b_idx,
+                100.0 * in_n as f64 / it,
+                100.0 * in_z as f64 / it,
+                100.0 * in_p as f64 / it,
+                100.0 * on as f64 / ot,
+                100.0 * oz as f64 / ot,
+                100.0 * op as f64 / ot,
+            );
+        }
         if let Some(ref f) = b.ffn {
             let dead = f.neuron_active_ema.iter().filter(|&&e| e < 0.05).count();
             let (dn, dz, dp) = f.w_down.ternary_stats();
@@ -90,9 +108,10 @@ pub fn run_probe(model: &TernaryModel, suite: &BenchmarkSuite) {
             let ex = &suite.dev[i];
             let (_, cache) = model.forward(&ex.tokens[..ex.tokens.len() - 1]);
             if let Some(bc) = cache.block_caches.last() {
+                if let Some(ref ac) = bc.attn_cache {
                 let seq = ex.tokens.len() - 1;
                 for h in 0..n_heads {
-                    let p_head = &bc.attn_cache.probs[h * seq * seq..(h + 1) * seq * seq];
+                    let p_head = &ac.probs[h * seq * seq..(h + 1) * seq * seq];
                     let row = &p_head[(seq - 1) * seq..seq * seq];
                     let mut h_ent = 0.0f64;
                     for &p in row {
@@ -103,6 +122,7 @@ pub fn run_probe(model: &TernaryModel, suite: &BenchmarkSuite) {
                     ent[h] += h_ent;
                 }
                 cnt += 1;
+                }
             }
         }
         if cnt > 0 {
