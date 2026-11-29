@@ -1,8 +1,53 @@
-# ternary_rust_lab
+<p align="center">
+  <img src="assets/banner.jpg" alt="ternary_rust_lab — Pure-Rust 1.58-bit Ternary Neural Architecture & AVX2/FMA SIMD Testbed" width="100%" />
+</p>
 
-A pure-Rust, CPU-scale **1.58-bit (`{-1, 0, +1}`) ternary neural network architecture, AVX2/FMA SIMD kernel, and continual-learning testbed**.
+<h1 align="center">ternary_rust_lab</h1>
 
-`ternary_rust_lab` implements end-to-end ternary training (Straight-Through Estimator + AdamW/Muon), 2-bit packed `.t158` serialization, zero-multiply AVX2/FMA inference kernels, weight-space surgery, and gated closed-loop continual updates with zero Python in the training or inference hot loop (only `rayon` in `Cargo.toml`).
+<p align="center">
+  <strong>Pure-Rust, CPU-scale 1.58-bit (<code>{-1, 0, +1}</code>) ternary neural network engine, AVX2/FMA SIMD kernel, and continual-learning testbed.</strong>
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-Pure_Hot_Loop-DEA584?style=flat-square&logo=rust&logoColor=111111" alt="Pure Rust" />
+  <img src="https://img.shields.io/badge/Weights-1.58--bit_%7B--1%2C0%2C%2B1%7D-2B2F36?style=flat-square" alt="1.58-bit Ternary" />
+  <img src="https://img.shields.io/badge/SIMD-AVX2_%2F_FMA-C87D55?style=flat-square" alt="AVX2/FMA SIMD" />
+  <img src="https://img.shields.io/badge/Peak_Throughput-11%2C098_tok%2Fs-1F6FEB?style=flat-square" alt="11,098 tok/s" />
+  <img src="https://img.shields.io/badge/Tests-25%2F25_Passing-2EA043?style=flat-square" alt="25/25 Passing" />
+</p>
+
+<p align="center">
+  <a href="#scope--limitations">Scope</a> ·
+  <a href="#architecture--pipeline">Architecture</a> ·
+  <a href="#repository-layout">Layout</a> ·
+  <a href="#verified-systems--kernel-engineering">Kernel Engineering</a>
+</p>
+
+`ternary_rust_lab` implements end-to-end ternary training (Straight-Through Estimator + AdamW/Muon), packed `.t158` serialization (2-bit and 5-trits/byte), zero-multiply AVX2/FMA inference kernels, weight-space surgery, and gated closed-loop continual updates with zero Python in the training or inference hot loop (only `rayon` in `Cargo.toml`).
+
+## Architecture & Pipeline
+
+```mermaid
+flowchart LR
+    A["Data Shards<br/>TinyStories · GSM8K · Probes"] --> B["STE Training<br/>AdamW / Muon · Ternary {-1,0,+1}"]
+    B --> C["Packed Serialization<br/>.t158 (2-bit & 5-trits/byte)"]
+    C --> D["AVX2 / FMA SIMD Kernel<br/>Zero-Multiply BitLinear · Arena"]
+    D --> E["Locked Evaluation & RSI<br/>FNV-1a Splits · Probe Surgery"]
+```
+
+## Repository Layout
+
+```text
+ternary-rust-lab/
+├── assets/          # Visual assets (hero banner)
+├── src/             # Pure-Rust engine (kernels, layers, models, optim, rsi, probe_surgery, eval, benchmark)
+├── data/            # Public training shards (tinystories_train.txt, gsm8k_train.tsv)
+├── weights/         # Serialized .t158 checkpoints across Phase 1–5 runs
+├── experiments.tsv  # Full experiment ledger
+├── state.json       # Latest run state metadata
+├── Cargo.toml       # Minimal dependency manifest (rayon only)
+└── Cargo.lock
+```
 
 ---
 
