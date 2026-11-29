@@ -1,0 +1,175 @@
+{
+  "project": "ternary_rust_lab",
+  "hardware_mode": "vm_cpu",
+  "cpu": "Intel Xeon Platinum 8481C (2 cores, AVX2 + AVX-512)",
+  "ram_gib": 7.8,
+  "toolchain": "rustc 1.100.1 / cargo 1.100.1 (100% Pure Rust, zero Python in training/inference hot loop)",
+  "target_param_budget": "2.43M - 2.46M parameters (Phase 2 tournament); ~0.72M slim rematch cohort vs 2.46M SparseMoEBitNet",
+  "scope_and_limitations": {
+    "positioning": "CPU-scale 1.58-bit ({-1, 0, +1}) ternary architecture, AVX2/FMA SIMD kernel, and continual-learning testbed in pure Rust.",
+    "data_regime": "Toy-scale byte-level LM-fitting regime trained on 400-row public shards (TinyStories + GSM8K subsets) plus synthetic arithmetic/algorithmic probes.",
+    "non_claims": "Not a general-purpose reasoning model. Low perplexity (e.g., lm_ppl = 1.21 on TernaryWaveLoopSlim) reflects small-shard LM fitting rather than general arithmetic or algorithmic reasoning (arith_exact = 0.00%, algo_exact = 4.17%)."
+  },
+  "benchmark_checksums": {
+    "heldout_n": 128,
+    "heldout_fnv1a": "0x1760f1b01332f672",
+    "retention_n": 300,
+    "retention_fnv1a": "0x376b4bffa12852d3"
+  },
+  "gates": {
+    "gradient_check_max_rel_err": 0.0001,
+    "gradient_check_status": "PASSED (12/12 cargo test --release, 0 compiler warnings, max grad rel_l2 = 8.36e-5, SIMD tail-safety verified, 0.00e0 .t158/.fp32 parity)",
+    "retention_max_drift_pp": 1.0,
+    "strict_heldout_improvement": true
+  },
+  "literature_anchors": [
+    {
+      "title": "The Era of 1-bit LLMs: All Large Language Models are in 1.58 Bits",
+      "url": "https://arxiv.org/abs/2402.17764"
+    },
+    {
+      "title": "BitNet b1.58 2B4T Technical Report",
+      "url": "https://arxiv.org/html/2504.12285v1"
+    },
+    {
+      "title": "Bitnet.cpp: Efficient Edge Inference for Ternary LLMs",
+      "url": "https://arxiv.org/html/2502.11880v1"
+    },
+    {
+      "title": "Scaling up Test-Time Compute with Latent Reasoning: A Recurrent Depth Approach",
+      "url": "https://arxiv.org/abs/2502.05171"
+    },
+    {
+      "title": "DeepLoop: Depth Scaling for Looped Transformers",
+      "url": "https://arxiv.org/html/2607.13491v2"
+    },
+    {
+      "title": "Looped Weight-Space Programming: LLM-Written Transformers",
+      "url": "https://mbzuai-oryx.github.io/LoopedWSP/"
+    },
+    {
+      "title": "Sparks of Weight-Space Programming",
+      "url": "https://rikiyat.github.io/blog/weight-space-programming/"
+    },
+    {
+      "title": "Why Do Neural Networks Forget: A Study of Collapse in Continual Learning",
+      "url": "https://arxiv.org/abs/2603.04580"
+    }
+  ],
+  "ternary_adaptations": [
+    {
+      "id": "ADAPT-1",
+      "name": "Ternary Anchored Loop-Stability Gate (TALSG)",
+      "family": "Ternary-specific adaptation of gated residual loops",
+      "description": "Depth-conditioned per-channel contraction gate g_t = sigmoid(u_t + v_t * RMSNorm(h_t)) plus input-anchor residual skip alpha_t * (h_0 - h_t), adapted to stabilize recurrent 1.58-bit ternary loops against norm drift and limit cycles at <0.22% parameter overhead."
+    },
+    {
+      "id": "ADAPT-2",
+      "name": "Ternary WaveLoop + Dead-Zone Revival (TWL-DZR)",
+      "family": "Ternary-specific adaptation of parallel short-convolution + attention",
+      "description": "Combines a zero-multiply causal depthwise ternary short-convolution (k=4) in parallel with causal attention inside a TALSG-gated looped block, paired with a Dead-Zone Revival heuristic that nudges zero-trapped STE ternary weights with deterministic sign-aligned momentum kicks."
+    },
+    {
+      "id": "ADAPT-3",
+      "name": "Dual-Path Ternary Specialist Bank + Retention-Importance Ternary Sign-Lock (RI-TSL)",
+      "family": "Ternary-specific adaptation of Fisher/EWC-style importance locking",
+      "description": "Pairs a shared 1.58-bit backbone and sparse ternary specialist residuals with a gradient-magnitude/Fisher-style sign-lock mask that freezes the top-p% retention-critical ternary signs during weight surgery and closed-loop RSI updates to bound retention drift below 1.0 pp."
+    }
+  ],
+  "phase": "phase_3a_rematch_active",
+  "winning_architecture": "TernaryWaveLoopSlim",
+  "winning_params": 719712,
+  "packed_weight_bytes": 298551,
+  "stage_progression": {
+    "baseline_bitnet": {
+      "heldout": 1.22,
+      "arith_exact": 0.0,
+      "algo_exact": 0.0,
+      "lm_ppl": 21.0,
+      "retention": 0.0,
+      "cpu_tok_per_sec": 92
+    },
+    "post_tournament": {
+      "heldout": 2.19,
+      "arith_exact": 0.0,
+      "algo_exact": 2.08,
+      "lm_ppl": 18.89,
+      "retention": 3.33,
+      "cpu_tok_per_sec": 91
+    },
+    "post_distillation": {
+      "heldout": 4.97,
+      "arith_exact": 0.0,
+      "algo_exact": 0.0,
+      "lm_ppl": 5.17,
+      "retention": 8.33,
+      "cpu_tok_per_sec": 2184
+    },
+    "post_surgery": {
+      "heldout": 4.98,
+      "arith_exact": 0.0,
+      "algo_exact": 0.0,
+      "lm_ppl": 5.16,
+      "retention": 8.33,
+      "cpu_tok_per_sec": 2184,
+      "kept_flips": 612
+    },
+    "post_rsi": {
+      "heldout": 5.77,
+      "arith_exact": 2.08,
+      "algo_exact": 0.0,
+      "lm_ppl": 5.2,
+      "retention": 8.33,
+      "retention_drift_pp": 0.0,
+      "cpu_tok_per_sec": 2051
+    }
+  },
+  "phase3a_rematch": {
+    "protocol": "1000 steps, bs=6, lr=8.0e-3, locked heldout_n=128 (0x1760f1b01332f672) and retention_n=300 (0x376b4bffa12852d3)",
+    "SparseMoEBitNet": {
+      "params": 2460928,
+      "dev_score": 3.38,
+      "heldout_score": 2.39,
+      "arith_exact": 0.0,
+      "algo_exact": 0.0,
+      "lm_ppl": 10.75,
+      "retention_score": 0.0,
+      "retention_drift_pp": 0.0,
+      "cpu_tok_per_sec": 1383,
+      "wall_secs": 121.6,
+      "checkpoint": "weights/rematch_moe_best.t158"
+    },
+    "TernaryWaveLoopSlim": {
+      "params": 719712,
+      "dev_score": 23.33,
+      "heldout_score": 21.67,
+      "arith_exact": 0.0,
+      "algo_exact": 4.17,
+      "lm_ppl": 1.21,
+      "retention_score": 3.0,
+      "retention_drift_pp": 0.0,
+      "cpu_tok_per_sec": 2347,
+      "wall_secs": 110.3,
+      "checkpoint": "weights/rematch_waveloop_best.t158"
+    },
+    "BaselineBitNetSlim": {
+      "params": 719808,
+      "steps": 1000,
+      "batch_size": 6,
+      "lr": 0.008,
+      "dev_score": 5.73,
+      "heldout_score": 4.17,
+      "arith_exact": 2.08,
+      "algo_exact": 2.08,
+      "lm_ppl": 10.28,
+      "retention_exact_n300": 0.33,
+      "retention_nll": 1.347,
+      "cpu_tok_per_sec": 2299,
+      "steps_per_sec": 13.8,
+      "wall_s": 72.7,
+      "status": "KEEP (matched-size control; TernaryWaveLoopSlim wins 5.20x on heldout at identical 0.72M params)"
+    }
+  },
+  "best_heldout_score": 21.67,
+  "peak_cpu_tok_per_sec": 2347
+}
