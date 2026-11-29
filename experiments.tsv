@@ -1,0 +1,44 @@
+iter	phase	model	params	dev_score	heldout_score	arith_exact	algo_exact	lm_ppl	retention_score	retention_drift_pp	cpu_tok_per_sec	status	notes
+T1	phase2_tournament	BaselineBitNet	2427136	1.12	1.22	0.00	0.00	21.00	0.00	0.00	92	KEEP	steps=25 wall=35.7s
+T2	phase2_tournament	LoopedBitNet	2442048	0.49	0.51	0.00	0.00	50.57	0.00	0.00	23	REVERT	steps=7 wall=37.7s
+T3	phase2_tournament	SparseMoEBitNet	2460928	2.41	2.19	0.00	2.08	18.89	3.33	0.00	91	KEEP	steps=47 wall=35.4s
+T4	phase2_tournament	HybridConvAttnBitNet	2431232	1.29	1.52	0.00	0.00	16.89	0.00	0.00	91	REVERT	steps=25 wall=35.6s
+T5	phase2_tournament	TalsgLoopedBitNet	2443840	0.14	0.14	0.00	0.00	179.00	0.00	0.00	23	REVERT	steps=7 wall=38.3s
+T6	phase2_tournament	TernaryWaveLoop	2443840	1.39	1.11	2.08	0.00	91.96	0.00	0.00	23	REVERT	steps=7 wall=38.3s
+T7	phase2_tournament	TernaryDualPath	2435328	0.99	1.06	0.00	0.00	24.19	0.00	0.00	92	REVERT	steps=31 wall=35.7s
+distill_d1_adamw	phase3_distill	SparseMoEBitNet	2460928	3.77	3.93	0.00	0.00	6.53	5.00	0.00	1410	CANDIDATE	optim=adamw lr=6.0e-3 steps=240 dzr=0
+distill_d2_muon	phase3_distill	SparseMoEBitNet	2460928	5.92	4.89	0.00	0.00	5.25	1.67	3.33	1416	REVERT	optim=muon lr=4.0e-3 steps=140
+distill_d3_adamw_s2	phase3_distill	SparseMoEBitNet	2460928	5.91	6.54	2.08	0.00	4.50	3.33	1.67	1470	REVERT	optim=adamw lr=4.0e-3 steps=180
+distill_d4_ritsl	phase3_distill	SparseMoEBitNet	2460928	5.89	5.95	0.00	0.00	4.32	3.33	1.67	1413	REVERT	optim=adamw lr=4.5e-3 steps=180
+S1	phase4_surgery	SparseMoEBitNet	2460928	3.73	3.90	0.00	0.00	6.53	5.00	0.00	1369	REVERT	edit1_lm_head_sign_flip_64 flips=64 layers=lm_head(64)
+S2	phase4_surgery	SparseMoEBitNet	2460928	3.70	3.85	0.00	0.00	6.53	5.00	0.00	1369	REVERT	edit2_write_heads_sign_flip_192 flips=576 layers=attn.wo(192),attn.wo(192),lm_head(192)
+S3	phase4_surgery	SparseMoEBitNet	2460928	3.77	3.93	0.00	0.00	6.53	6.67	-1.67	1369	REVERT	edit3_ffn_down_sign_flip_384 flips=3072 layers=moe.w_down(384),moe.w_down(384),moe.w_down(384),moe.w_down(384),moe.w_down(384),moe.w_down(384),moe.w_down(384),moe.w_down(384)
+S4	phase4_surgery	SparseMoEBitNet	2460928	3.77	3.93	0.00	0.00	6.53	5.00	0.00	1369	REVERT	edit4_dead_neuron_revival flips=0 layers=none
+distill_d5_ritsl_exact	phase3_distill	SparseMoEBitNet	2460928	7.25	5.20	0.00	0.00	4.94	1.67	3.33	1421	REVERT	optim=adamw lr=4.0e-3 steps=180
+S1	phase4_surgery	SparseMoEBitNet	2460928	3.77	3.93	0.00	0.00	8.57	5.00	0.00	1336	REVERT	edit1_lm_head_micro_flip_8 flips=8 layers=lm_head(8)
+S2	phase4_surgery	SparseMoEBitNet	2460928	3.77	3.93	0.00	0.00	8.57	5.00	0.00	1336	REVERT	edit2_lm_head_micro_flip_16 flips=16 layers=lm_head(16)
+S3	phase4_surgery	SparseMoEBitNet	2460928	3.77	3.93	0.00	0.00	8.57	5.00	0.00	1336	REVERT	edit3_attn_wo_micro_flip_24 flips=48 layers=attn.wo(24),attn.wo(24)
+S4	phase4_surgery	SparseMoEBitNet	2460928	3.77	3.93	0.00	0.00	8.57	5.00	0.00	1336	REVERT	edit4_moe_down_micro_flip_48 flips=384 layers=moe.w_down(48),moe.w_down(48),moe.w_down(48),moe.w_down(48),moe.w_down(48),moe.w_down(48),moe.w_down(48),moe.w_down(48)
+S5	phase4_surgery	SparseMoEBitNet	2460928	3.77	3.93	0.00	0.00	8.57	5.00	0.00	1336	KEEP	edit4_dead_neuron_revival flips=491 layers=b0.e0(4n),b0.e1(4n),b0.e2(4n),b0.e3(4n),b1.e0(4n),b1.e1(4n),b1.e2(4n),b1.e3(4n)
+distill_d6_ritsl_fixed	phase3_distill	SparseMoEBitNet	2460928	5.79	4.97	0.00	0.00	5.17	8.33	-3.33	2184	KEEP	optim=adamw lr=2.5e-3 steps=140
+S1	phase4_surgery	SparseMoEBitNet	2460928	5.79	4.97	0.00	0.00	5.17	8.33	0.00	1450	REVERT	edit1_lm_head_micro_flip_8 flips=8 layers=lm_head(8)
+S2	phase4_surgery	SparseMoEBitNet	2460928	5.79	4.96	0.00	0.00	5.17	8.33	0.00	1450	REVERT	edit2_lm_head_micro_flip_16 flips=16 layers=lm_head(16)
+S3	phase4_surgery	SparseMoEBitNet	2460928	5.79	4.97	0.00	0.00	5.17	8.33	0.00	1450	REVERT	edit3_attn_wo_micro_flip_24 flips=48 layers=attn.wo(24),attn.wo(24)
+S4	phase4_surgery	SparseMoEBitNet	2460928	5.79	4.97	0.00	0.00	5.17	6.67	1.67	1450	REVERT	edit4_moe_down_micro_flip_160 flips=1280 layers=moe.w_down(160),moe.w_down(160),moe.w_down(160),moe.w_down(160),moe.w_down(160),moe.w_down(160),moe.w_down(160),moe.w_down(160)
+S5	phase4_surgery	SparseMoEBitNet	2460928	5.79	4.97	0.00	0.00	5.17	8.33	0.00	1450	REVERT	edit4_dead_neuron_revival flips=315 layers=b0.e1(2n),b0.e2(4n),b0.e3(2n),b1.e0(4n),b1.e1(4n),b1.e2(4n),b1.e3(4n)
+S1	phase4_surgery	SparseMoEBitNet	2460928	5.84	4.95	0.00	0.00	5.16	8.33	0.00	2187	REVERT	edit1_lm_head_contrastive_48 flips=48 layers=lm_head(48)
+S2	phase4_surgery	SparseMoEBitNet	2460928	6.92	4.97	0.00	0.00	5.16	8.33	0.00	2187	KEEP	edit2_head3_wo_contrastive_96 flips=192 layers=attn.wo(96),attn.wo(96)
+S3	phase4_surgery	SparseMoEBitNet	2460928	6.94	4.98	0.00	0.00	5.16	8.33	0.00	2187	KEEP	edit3_attn_wo_contrastive_64 flips=128 layers=attn.wo(64),attn.wo(64)
+S4	phase4_surgery	SparseMoEBitNet	2460928	5.89	4.99	0.00	0.00	5.16	6.67	1.67	2187	REVERT	edit4_moe_down_contrastive_128 flips=1024 layers=moe.w_down(128),moe.w_down(128),moe.w_down(128),moe.w_down(128),moe.w_down(128),moe.w_down(128),moe.w_down(128),moe.w_down(128)
+S5	phase4_surgery	SparseMoEBitNet	2460928	6.94	4.98	0.00	0.00	5.16	8.33	0.00	2187	KEEP	edit4_dead_neuron_revival flips=292 layers=b0.e0(3n),b0.e1(4n),b0.e2(4n),b0.e3(2n),b1.e0(4n),b1.e1(4n),b1.e2(4n),b1.e3(4n)
+RSI1	phase5_rsi	SparseMoEBitNet	2460928	5.54	4.74	0.00	0.00	5.42	10.00	-1.67	1387	REVERT	solved=1/72 hard=71
+RSI2	phase5_rsi	SparseMoEBitNet	2460928	4.57	4.78	0.00	0.00	5.37	6.67	1.67	1370	REVERT	solved=3/72 hard=69
+RSI3	phase5_rsi	SparseMoEBitNet	2460928	4.50	4.78	0.00	0.00	5.37	8.33	0.00	2114	REVERT	solved=3/72 hard=69
+RSI4	phase5_rsi	SparseMoEBitNet	2460928	5.79	5.77	2.08	0.00	5.20	8.33	0.00	2158	KEEP	solved=2/72 hard=70
+scale_moe2m_s1000	phase3_scale	SparseMoEBitNet	2460928	1.49	1.47	0.00	0.00	17.52	0.00	0.00	1287	KEEP	bs=2 lr=5.0e-3 sps=20.4 wall=48.9s
+scale_moe2m_s2000	phase3_scale	SparseMoEBitNet	2460928	1.50	1.42	0.00	0.00	18.09	0.00	0.00	1322	REVERT	bs=2 lr=5.0e-3 sps=15.0 wall=133.7s
+scale_moe2m_s3000	phase3_scale	SparseMoEBitNet	2460928	1.54	1.43	0.00	0.00	18.00	0.00	0.00	1312	REVERT	bs=2 lr=5.0e-3 sps=13.3 wall=225.3s
+scale_moe2m_s4000	phase3_scale	SparseMoEBitNet	2460928	2.95	2.55	0.00	2.08	14.94	0.00	0.00	1351	KEEP	bs=2 lr=5.0e-3 sps=12.9 wall=310.0s
+rematch_moe_s1000	phase3_scale	SparseMoEBitNet	2460928	3.38	2.39	0.00	0.00	10.75	0.00	0.00	1383	KEEP	bs=6 lr=8.0e-3 sps=8.2 wall=121.6s
+rematch_waveloop_s1000	phase3_scale	TernaryWaveLoopSlim	719712	23.33	21.67	0.00	4.17	1.21	3.00	0.00	2347	KEEP	bs=6 lr=8.0e-3 sps=9.1 wall=110.3s
+rematch_baseline_slim_s1000	phase3_scale	BaselineBitNetSlim	719808	5.73	4.17	2.08	2.08	10.28	0.33	0.00	2299	KEEP	bs=6 lr=8.0e-3 sps=13.8 wall=72.7s
