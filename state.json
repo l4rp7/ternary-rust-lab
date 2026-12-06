@@ -18,7 +18,7 @@
   },
   "gates": {
     "gradient_check_max_rel_err": 0.0001,
-    "gradient_check_status": "PASSED (25/25 cargo test --release, 0 warnings, all layers & models < 1e-4 rel_l2, 0.00e0 .t158/.fp32 parity, exhaustive 243-state 5-trit pack, full 8-row SIMD tail safety)",
+    "gradient_check_status": "PASSED (29/29 cargo test --release: 25 engine + 4 GEMV/TL1/TL2/Packed5 tests, 0 warnings, all layers & models < 1e-4 rel_l2, 0.00e0 .t158/.fp32 parity)",
     "retention_max_drift_pp": 1.0,
     "strict_heldout_improvement": true
   },
@@ -76,7 +76,7 @@
       "description": "Pairs a shared 1.58-bit backbone and sparse ternary specialist residuals with a gradient-magnitude/Fisher-style sign-lock mask that freezes the top-p% retention-critical ternary signs during weight surgery and closed-loop RSI updates to bound retention drift below 1.0 pp."
     }
   ],
-  "phase": "phase_5_mega_swarm_completed",
+  "phase": "phase_6_multigen_rsi_and_gemv_bench_completed",
   "winning_architecture": "TernaryWaveLoopSlim",
   "winning_params": 719712,
   "packed_weight_bytes": 298551,
@@ -181,5 +181,92 @@
   "best_retention_nll": 0.839,
   "best_arith_exact": 8.33,
   "peak_arith_exact_1k": 6.25,
-  "best_arith_architecture": "ApexMHC (TernaryApexV5) + B7 + WSD"
+  "best_arith_architecture": "ApexMHC (TernaryApexV5) + B7 + WSD",
+  "author": {
+    "name": "Shlok Bendkule (l4rp7)",
+    "orcid": "0009-0004-8376-4387",
+    "portfolio": "https://l4rp7.github.io/"
+  },
+  "license": "MIT",
+  "phase6_rsi_v2_multigen": {
+    "protocol": "RI-TSL v2 (Fisher dw^2 40% lock + A-GEM Null-Space Projection + K=16 rollouts + retention_nll guardrail <= +0.0300) on locked heldout=128 (0x1760f1b01332f672) and retention=300 (0x376b4bffa12852d3)",
+    "generations": [
+      {
+        "gen": 0,
+        "checkpoint": "weights/p4_apex_v4_b7_3k_best.t158",
+        "heldout": 25.0,
+        "arith_exact": 4.17,
+        "algo_exact": 8.33,
+        "lm_ppl": 1.13,
+        "retention": 8.0,
+        "ret_nll": 0.8584,
+        "delta_nll": 0.0,
+        "status": "BASELINE"
+      },
+      {
+        "gen": 2,
+        "checkpoint": "weights/p5_d4_nullspace_rsi_best.t158",
+        "heldout": 25.83,
+        "arith_exact": 4.17,
+        "algo_exact": 10.42,
+        "lm_ppl": 1.13,
+        "retention": 9.33,
+        "ret_nll": 0.8619,
+        "delta_nll": 0.0035,
+        "status": "KEEP (ALL-TIME RECORD)"
+      },
+      {
+        "gen": 3,
+        "run": "p6_ritsl_v2_rsi_gen3",
+        "self_solved": "16/64",
+        "agem_proj": "10/28",
+        "heldout": 20.83,
+        "arith_exact": 0.0,
+        "algo_exact": 2.08,
+        "lm_ppl": 1.13,
+        "retention": 8.0,
+        "ret_nll": 0.8509,
+        "delta_nll": -0.0075,
+        "status": "REVERT"
+      },
+      {
+        "gen": 4,
+        "run": "p6_ritsl_v2_rsi_gen4",
+        "self_solved": "21/64",
+        "agem_proj": "4/28",
+        "heldout": 24.17,
+        "arith_exact": 2.08,
+        "algo_exact": 8.33,
+        "lm_ppl": 1.13,
+        "retention": 9.33,
+        "ret_nll": 0.8591,
+        "delta_nll": 0.0007,
+        "status": "REVERT"
+      },
+      {
+        "gen": 5,
+        "run": "p6_ritsl_v2_rsi_gen5",
+        "self_solved": "17/64",
+        "agem_proj": "4/28",
+        "heldout": 23.33,
+        "arith_exact": 0.0,
+        "algo_exact": 8.33,
+        "lm_ppl": 1.13,
+        "retention": 7.33,
+        "ret_nll": 0.8517,
+        "delta_nll": -0.0067,
+        "status": "REVERT"
+      }
+    ]
+  },
+  "phase6_gemv_benchmark": {
+    "binary": "src/bin/gemv_avx2_bench.rs",
+    "cpu": "Intel Xeon 6985P-C (2 vCPUs, AVX2, Rayon 2 threads)",
+    "peak_gops": {
+      "ternary_rust_lab_row8_avx2": 31.9,
+      "ternary_rust_lab_packed_ternary5": 22.97,
+      "bitnet_cpp_ref_tl1_avx2_lut": 192.62,
+      "bitnet_cpp_ref_tl2_avx2_lut": 185.62
+    }
+  }
 }

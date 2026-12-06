@@ -13,14 +13,24 @@
   <img src="https://img.shields.io/badge/Weights-1.58--bit_%7B--1%2C0%2C%2B1%7D-2B2F36?style=flat-square" alt="1.58-bit Ternary" />
   <img src="https://img.shields.io/badge/SIMD-AVX2_%2F_FMA-C87D55?style=flat-square" alt="AVX2/FMA SIMD" />
   <img src="https://img.shields.io/badge/Peak_Throughput-11%2C098_tok%2Fs-1F6FEB?style=flat-square" alt="11,098 tok/s" />
-  <img src="https://img.shields.io/badge/Tests-25%2F25_Passing-2EA043?style=flat-square" alt="25/25 Passing" />
+  <img src="https://img.shields.io/badge/Tests-29%2F29_Passing-2EA043?style=flat-square" alt="29/29 Passing" />
+  <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
+</p>
+
+<p align="center">
+  Author: <strong>Shlok Bendkule (l4rp7)</strong> ·
+  ORCID: <a href="https://orcid.org/0009-0004-8376-4387">0009-0004-8376-4387</a> ·
+  Portfolio: <a href="https://l4rp7.github.io/">l4rp7.github.io</a>
 </p>
 
 <p align="center">
   <a href="#scope--limitations">Scope</a> ·
   <a href="#architecture--pipeline">Architecture</a> ·
   <a href="#repository-layout">Layout</a> ·
-  <a href="#verified-systems--kernel-engineering">Kernel Engineering</a>
+  <a href="#verified-systems--kernel-engineering">Kernel Engineering</a> ·
+  <a href="#phase-6-multi-generation-ri-tsl-v2-null-space-rsi-gen-0gen-5">Multi-Gen RSI</a> ·
+  <a href="#head-to-head-avx2-ternary-gemv-benchmark-vs-bitnetcpp-tl1tl2">GEMV Benchmark</a> ·
+  <a href="#author-license--citation">Citation</a>
 </p>
 
 `ternary_rust_lab` implements end-to-end ternary training (Straight-Through Estimator + AdamW/Muon), packed `.t158` serialization (2-bit and 5-trits/byte), zero-multiply AVX2/FMA inference kernels, weight-space surgery, and gated closed-loop continual updates with zero Python in the training or inference hot loop (only `rayon` in `Cargo.toml`).
@@ -41,10 +51,14 @@ flowchart LR
 ternary-rust-lab/
 ├── assets/          # Visual assets (hero banner)
 ├── src/             # Pure-Rust engine (kernels, layers, models, optim, rsi, probe_surgery, eval, benchmark)
+│   └── bin/
+│       └── gemv_avx2_bench.rs  # Head-to-head AVX2 ternary GEMV benchmark vs. bitnet.cpp TL1/TL2 LUT
 ├── data/            # Public training shards (tinystories_train.txt, gsm8k_train.tsv)
 ├── weights/         # Serialized .t158 checkpoints across Phase 1–5 runs
-├── experiments.tsv  # Full experiment ledger
+├── experiments.tsv  # Full experiment ledger (Phases 2–6)
 ├── state.json       # Latest run state metadata
+├── LICENSE          # MIT License (Copyright 2026 Shlok Bendkule)
+├── CITATION.cff     # Citation metadata (ORCID 0009-0004-8376-4387)
 ├── Cargo.toml       # Minimal dependency manifest (rayon only)
 └── Cargo.lock
 ```
@@ -210,3 +224,76 @@ RUSTFLAGS="-C target-cpu=native" cargo test --release
 RUSTFLAGS="-C target-cpu=native" cargo run --release -- verify weights/p5_d4_nullspace_rsi_best.t158
 RUSTFLAGS="-C target-cpu=native" cargo run --release -- verify weights/p5_apex_v5_wsd_3k_best.t158
 ```
+
+---
+
+## Phase 6: Multi-Generation RI-TSL v2 Null-Space RSI (Gen 0–Gen 5)
+
+To test continual self-improvement beyond the Phase 5 Gen 2 record (`weights/p5_d4_nullspace_rsi_best.t158`), we implemented the full **RI-TSL v2 Null-Space RSI** loop directly in `src/rsi.rs` (`cargo run --release -- rsi_v2`) combining:
+- **Diagonal empirical Fisher `dw^2` 40% sign-lock** computed on disjoint `retention_cal`,
+- **A-GEM null-space gradient projection** (`g <- g - (<g, g_ref> / ||g_ref||^2) * g_ref` whenever `<g, g_ref> < 0` on unlocked `BitLinear` weights),
+- **`K = 16` rollout sampling** per task (`64` tasks/gen, greedy + diverse temperatures `0.25–1.15`), and
+- **Strict monotonic held-out + `retention_nll` guardrail** (`heldout > best`, `ret_drift <= 1.0 pp`, `delta_nll <= +0.0300`) on locked `heldout_n = 128` (`0x1760f1b01332f672`) and `retention_n = 300` (`0x376b4bffa12852d3`).
+
+| Generation | Checkpoint / Run | Self-Solved (`K=16`) | A-GEM Proj. | Held-Out | Arith Exact | Algo Exact | LM PPL | Retention (`n=300`) | Ret NLL | `delta_nll` vs Gen 0 | Status |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Gen 0** | `p4_apex_v4_b7_3k_best.t158` | — | — | 25.00 | 4.17% | 8.33% | 1.13 | 8.00% | 0.8584 | `0.0000` | Baseline |
+| **Gen 2** | **`p5_d4_nullspace_rsi_best.t158`** | 13–24/64 | Active | **25.83** | **4.17%** | **10.42%** | **1.13** | **9.33%** | **0.8619** | **`+0.0035`** | **KEEP (Champion)** |
+| **Gen 3** | `p6_ritsl_v2_rsi_gen3` | 16/64 | 10/28 | 20.83 | 0.00% | 2.08% | 1.13 | 8.00% | 0.8509 | `-0.0075` | REVERT |
+| **Gen 4** | `p6_ritsl_v2_rsi_gen4` | 21/64 | 4/28 | 24.17 | 2.08% | 8.33% | 1.13 | 9.33% | 0.8591 | `+0.0007` | REVERT |
+| **Gen 5** | `p6_ritsl_v2_rsi_gen5` | 17/64 | 4/28 | 23.33 | 0.00% | 8.33% | 1.13 | 7.33% | 0.8517 | `-0.0067` | REVERT |
+
+*(Note: Gen 1 was an intermediate generation within the Phase 5 Div 4 run that produced the Gen 2 checkpoint; Gen 3–5 were executed sequentially starting from the locked Gen 2 champion.)*
+
+### Honest Multi-Gen RSI Findings
+- **Zero catastrophic forgetting across all 5 generations:** Across Gen 3–5, the Fisher `dw^2` 40% lock + A-GEM null-space projection held retention drift within `+0.67 pp` (and improved `retention_nll` by `-0.0075` in Gen 3 and `-0.0067` in Gen 5), never tripping the `delta_nll <= +0.0300` guardrail.
+- **0.72M discrete ternary basin plateau:** Rollout sampling remained healthy (`16–21/64` self-solves/gen), ruling out rollout starvation, but none of Gen 3–5 surpassed Gen 2's `25.83` held-out record (`20.83`, `24.17`, `23.33`). All three were automatically reverted by the strict gate, preserving `weights/p5_d4_nullspace_rsi_best.t158` as the all-time champion.
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo run --release -- rsi_v2 weights/p5_d4_nullspace_rsi_best.t158 weights/p6_ritsl_v2_rsi_gen5_best.t158 3 5 weights/p4_apex_v4_b7_3k_best.t158
+```
+
+---
+
+## Head-to-Head AVX2 Ternary GEMV Benchmark vs. `bitnet.cpp` TL1/TL2
+
+Reproducible standalone Rust benchmark (`src/bin/gemv_avx2_bench.rs`) comparing `ternary_rust_lab`'s two packed ternary kernels against faithful `bitnet.cpp`-style AVX2 lookup-table (LUT) reference kernels (**TL1**: 2-weight 16-entry `vpshufb` int8 LUT at `2.00 bpw`; **TL2**: 3-weight sign-symmetric `vpshufb` + `vpsignb` int8 LUT at `1.67 bpw`) on identical ternary weight matrices and FP32 activation vectors.
+
+Measured on a 2-vCPU Intel Xeon 6985P-C (AVX2, Rayon 2 threads, release build, median latency over 30–200 timed iterations after warmup). TL1/TL2 timings **include** online FP32-to-int8 activation quantization and LUT construction on every call. `GOPS = (2 * M * N) / latency_s / 1e9`; `Eff. tok/s (24L) = 1e6 / (latency_us * 7 * 24)` (7 linear projections/layer × 24 layers).
+
+| Shape (`M × N`) | Kernel | bpw | Weight KB | Median Lat (us) | GOPS | Proj/s | Eff. tok/s (24L) | Rel L2 vs FP32 |
+| :--- | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `160 × 432` | `ternary-rust-lab row8 AVX2` | 2.00 | 16.9 | 15.7 | 8.83 | 63,841 | 380.00 | `3.80e-7` |
+| `160 × 432` | `ternary-rust-lab PackedTernary5` | **1.60** | **13.5** | 17.1 | 8.10 | 58,599 | 348.81 | `3.43e-7` |
+| `160 × 432` | `bitnet.cpp-ref TL1 AVX2 LUT` | 2.00 | 16.9 | **14.4** | 9.58 | 69,295 | 412.47 | `7.03e-3` |
+| `160 × 432` | `bitnet.cpp-ref TL2 AVX2 LUT` | 1.67 | 14.1 | **14.4** | **9.59** | 69,391 | 413.04 | `1.13e-2` |
+| `2048 × 2048` | `ternary-rust-lab row8 AVX2` | 2.00 | 1,024.0 | 266.7 | 31.45 | 3,749 | 22.31 | `7.74e-7` |
+| `2048 × 2048` | `ternary-rust-lab PackedTernary5` | **1.60** | **819.2** | 365.3 | 22.97 | 2,738 | 16.30 | `7.75e-7` |
+| `2048 × 2048` | `bitnet.cpp-ref TL1 AVX2 LUT` | 2.00 | 1,024.0 | **50.1** | **167.53** | 19,972 | **118.88** | `7.89e-3` |
+| `2048 × 2048` | `bitnet.cpp-ref TL2 AVX2 LUT` | 1.67 | 855.0 | 50.8 | 165.10 | 19,682 | 117.15 | `1.15e-2` |
+| `1536 × 4096` | `ternary-rust-lab row8 AVX2` | 2.00 | 1,536.0 | 394.4 | 31.90 | 2,535 | 15.09 | `1.04e-6` |
+| `1536 × 4096` | `ternary-rust-lab PackedTernary5` | **1.60** | **1,228.8** | 550.4 | 22.86 | 1,817 | 10.82 | `1.04e-6` |
+| `1536 × 4096` | `bitnet.cpp-ref TL1 AVX2 LUT` | 2.00 | 1,536.0 | 74.1 | 169.77 | 13,492 | 80.31 | `8.20e-3` |
+| `1536 × 4096` | `bitnet.cpp-ref TL2 AVX2 LUT` | 1.67 | 1,280.6 | **73.7** | **170.71** | 13,567 | **80.75** | `1.17e-2` |
+| `4096 × 4096` | `ternary-rust-lab row8 AVX2` | 2.00 | 4,096.0 | 1,068.7 | 31.40 | 936 | 5.57 | `1.07e-6` |
+| `4096 × 4096` | `ternary-rust-lab PackedTernary5` | **1.60** | **3,276.8** | 1,473.4 | 22.77 | 679 | 4.04 | `1.06e-6` |
+| `4096 × 4096` | `bitnet.cpp-ref TL1 AVX2 LUT` | 2.00 | 4,096.0 | **174.2** | **192.62** | 5,740 | **34.17** | `7.60e-3` |
+| `4096 × 4096` | `bitnet.cpp-ref TL2 AVX2 LUT` | 1.67 | 3,415.0 | 180.8 | 185.62 | 5,532 | 32.93 | `1.17e-2` |
+
+### Key Benchmark Takeaways
+- **Exact FP32 activations vs. int8 `vpshufb` LUT throughput:** At tiny L1-resident `TernaryApexV4` dimensions (`160 × 432`), `packed_row8_dot_avx2` (`15.7 us`, `8.83 GOPS`) is within `8.3%` of TL1/TL2 (`14.4 us`) with exact FP32 activation fidelity (`RelL2 = 3.80e-7`). At LLM-scale shapes (`2048 × 2048` to `4096 × 4096`), `bitnet.cpp`-style TL1/TL2 `vpshufb` LUT kernels reach **`165.1–192.6 GOPS`** (**`5.3×–6.1×` faster** than FP32 `row8 AVX2` at `31.4–31.9 GOPS`) because 32 int8 output rows are evaluated per `vpshufb` instruction, trading `~0.76%–1.17%` int8 activation quantization error (`RelL2`).
+- **Smallest weight footprint (`PackedTernary5`, `1.60 bpw`):** Base-3 5-trits/byte packing (`3^5 = 243 < 256`) uses **`20.0%` less weight memory** than 2-bit/TL1 (`3,276.8 KB` vs `4,096.0 KB` at `4096 × 4096`) and **`4.0%` less** than TL2 (`3,415.0 KB`), with exact FP32 parity (`RelL2 = 1.06e-6`).
+
+```bash
+RUSTFLAGS="-C target-cpu=native" cargo run --release --bin gemv_avx2_bench
+```
+
+---
+
+## Author, License & Citation
+
+- **Author:** Shlok Bendkule (`l4rp7`)
+- **ORCID:** [0009-0004-8376-4387](https://orcid.org/0009-0004-8376-4387)
+- **Portfolio:** [https://l4rp7.github.io/](https://l4rp7.github.io/)
+- **License:** [MIT License](LICENSE) (Copyright © 2026 Shlok Bendkule)
+- **Citation:** See [`CITATION.cff`](CITATION.cff) for machine-readable BibTeX/CFF metadata.

@@ -1,0 +1,24 @@
+cff-version: 1.2.0
+message: "If you use ternary_rust_lab in your research or benchmarks, please cite it using the metadata below."
+title: "ternary_rust_lab: Pure-Rust 1.58-Bit Ternary Neural Architecture, AVX2/FMA SIMD Kernel, and Continual-Learning Testbed"
+type: software
+authors:
+  - family-names: "Bendkule"
+    given-names: "Shlok"
+    alias: "l4rp7"
+    orcid: "https://orcid.org/0009-0004-8376-4387"
+    website: "https://l4rp7.github.io/"
+repository-code: "https://github.com/l4rp7/ternary-rust-lab"
+url: "https://l4rp7.github.io/"
+license: MIT
+version: "0.2.0"
+date-released: "2026-12-06"
+keywords:
+  - ternary neural networks
+  - BitNet b1.58
+  - AVX2 SIMD
+  - GEMV
+  - continual learning
+  - recursive self-improvement
+  - null-space projection
+  - Rust

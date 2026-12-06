@@ -78,3 +78,6 @@ p5_d3_ema_0995	phase5_div3	TernaryApexV4	719204	21.11	21.67	2.08	2.08	1.18	2.67	
 p5_d5_8row_avx2_arena	phase5_div5	TernaryApexV4	719204	23.33	25.00	4.17	8.33	1.13	8.00	0.00	11098	WIN	packed_row8_dot_avx2 + zero-alloc arena (2.78x-3.99x speedup, 11098 tok/s)
 p5_d5_trit5_t158v2	phase5_div5	TernaryApexV4	719204	23.33	25.00	4.17	8.33	1.13	8.00	0.00	11098	WIN	5-trits/byte (3^5=243, 1.60 bits/w, 20% smaller payload, 0.00e0 parity)
 p5_d4_ritsl_v2_rsi_gen2	phase5_div4	TernaryApexV4	719204	22.22	25.83	4.17	10.42	1.13	9.33	-1.33	9477	KEEP	RI-TSL v2 (Fisher dw^2 40% lock + A-GEM Null-Space + K=16 rollouts, dnll=+0.0035, ALL-TIME RECORD)
+p6_ritsl_v2_rsi_gen3	phase6_rsi_v2	TernaryApexV4	719204	21.11	20.83	0.00	2.08	1.13	8.00	0.00	6807	REVERT	RI-TSL v2 (Fisher dw^2 40.0% lock + A-GEM 10/28 + K=16, solved=16/64, ret_nll=0.8509, dnll=-0.0075)
+p6_ritsl_v2_rsi_gen4	phase6_rsi_v2	TernaryApexV4	719204	21.11	24.17	2.08	8.33	1.13	9.33	-1.33	6849	REVERT	RI-TSL v2 (Fisher dw^2 40.0% lock + A-GEM 4/28 + K=16, solved=21/64, ret_nll=0.8591, dnll=+0.0007)
+p6_ritsl_v2_rsi_gen5	phase6_rsi_v2	TernaryApexV4	719204	22.22	23.33	0.00	8.33	1.13	7.33	0.67	9214	REVERT	RI-TSL v2 (Fisher dw^2 40.0% lock + A-GEM 4/28 + K=16, solved=17/64, ret_nll=0.8517, dnll=-0.0067)

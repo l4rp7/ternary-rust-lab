@@ -562,6 +562,70 @@ fn main() {
                 fm.cpu_tok_per_sec
             );
         }
+        "rsi_v2" => {
+            let in_path = args.get(2).map(|s| s.as_str()).unwrap_or("weights/p5_d4_nullspace_rsi_best.t158");
+            let out_path = args.get(3).map(|s| s.as_str()).unwrap_or("weights/p6_ritsl_v2_rsi_gen5_best.t158");
+            let start_gen: usize = args.get(4).and_then(|s| s.parse().ok()).unwrap_or(3);
+            let end_gen: usize = args.get(5).and_then(|s| s.parse().ok()).unwrap_or(5);
+            let base_path = args.get(6).map(|s| s.as_str()).unwrap_or("weights/p4_apex_v4_b7_3k_best.t158");
+            let base_model = load_any_model(base_path).expect("load Gen 0 baseline model");
+            let (base_m, base_dev) = full_eval(&base_model, &suite);
+            println!(
+                "Gen 0 Baseline [{}]: dev={:.2} heldout={:.2} (arith={:.2}% algo={:.2}% ppl={:.2}) ret={:.2}% nll={:.4}",
+                base_path, base_dev, base_m.composite, base_m.arith_exact, base_m.algo_exact, base_m.lm_ppl, base_m.retention_exact, base_m.retention_nll
+            );
+            let mut model = load_any_model(in_path).expect("load start model");
+            let (start_m, start_dev) = full_eval(&model, &suite);
+            println!(
+                "Start Checkpoint [{}]: dev={:.2} heldout={:.2} (arith={:.2}% algo={:.2}% ppl={:.2}) ret={:.2}% nll={:.4} (drift {:+.2}pp, dnll {:+.4})",
+                in_path, start_dev, start_m.composite, start_m.arith_exact, start_m.algo_exact, start_m.lm_ppl, start_m.retention_exact, start_m.retention_nll,
+                base_m.retention_exact - start_m.retention_exact, start_m.retention_nll - base_m.retention_nll
+            );
+            let reps = rsi::run_nullspace_rsi_v2(
+                &mut model,
+                &suite,
+                start_gen,
+                end_gen,
+                base_m.retention_exact,
+                base_m.retention_nll,
+                0.03,
+            );
+            let mut any_kept = false;
+            for r in &reps {
+                if r.kept {
+                    any_kept = true;
+                }
+                let row = format!(
+                    "p6_ritsl_v2_rsi_gen{}	phase6_rsi_v2	{}	{}	{:.2}	{:.2}	{:.2}	{:.2}	{:.2}	{:.2}	{:.2}	{:.0}	{}	RI-TSL v2 (Fisher dw^2 {:.1}% lock + A-GEM {}/{} + K=16, solved={}/{}, ret_nll={:.4}, dnll={:+.4})",
+                    r.gen,
+                    model.arch.name(),
+                    model.param_count(),
+                    r.dev_score,
+                    r.metrics.composite,
+                    r.metrics.arith_exact,
+                    r.metrics.algo_exact,
+                    r.metrics.lm_ppl,
+                    r.metrics.retention_exact,
+                    r.ret_drift_pp,
+                    r.metrics.cpu_tok_per_sec,
+                    if r.kept { "KEEP" } else { "REVERT" },
+                    r.locked_pct,
+                    r.agem_projections,
+                    r.total_steps,
+                    r.self_solved,
+                    r.sampled_tasks,
+                    r.metrics.retention_nll,
+                    r.delta_nll
+                );
+                append_exp_tsv(&row);
+            }
+            if any_kept {
+                let bytes = save_packed_model(&model, out_path).expect("save rsi_v2 best");
+                println!("Saved improved RI-TSL v2 checkpoint to {} ({:.1} KB)", out_path, bytes as f64 / 1024.0);
+            } else {
+                println!("No Gen {}..{} candidate beat the strict heldout + retention_nll guardrail; Gen 2 checkpoint remains best.", start_gen, end_gen);
+            }
+        }
         "infer" => {
             let path = args.get(2).map(|s| s.as_str()).unwrap_or("weights/final_rsi.t158");
             let prompt = args.get(3).map(|s| s.as_str()).unwrap_or("CALC (12+8)*3-5 => ");
@@ -588,7 +652,7 @@ fn main() {
                 let model = load_any_model(path).expect("load model");
                 let (m, dev) = full_eval(&model, &suite);
                 println!(
-                    "Verified {} ({} params): dev={:.2} heldout={:.2} (arith={:.1}% algo={:.1}% lm_ppl={:.2}) retention={:.1}% peak_cpu_tok/s={:.0}",
+                    "Verified {} ({} params): dev={:.2} heldout={:.2} (arith={:.2}% algo={:.2}% lm_ppl={:.2}) retention={:.2}% ret_nll={:.4} peak_cpu_tok/s={:.0}",
                     model.arch.name(),
                     model.param_count(),
                     dev,
@@ -597,6 +661,7 @@ fn main() {
                     m.algo_exact,
                     m.lm_ppl,
                     m.retention_exact,
+                    m.retention_nll,
                     m.cpu_tok_per_sec
                 );
             } else {
