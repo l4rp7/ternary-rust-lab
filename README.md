@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Weights-1.58--bit_%7B--1%2C0%2C%2B1%7D-2B2F36?style=flat-square" alt="1.58-bit Ternary" />
   <img src="https://img.shields.io/badge/SIMD-AVX2_%2F_FMA-C87D55?style=flat-square" alt="AVX2/FMA SIMD" />
   <img src="https://img.shields.io/badge/Peak_Throughput-11%2C098_tok%2Fs-1F6FEB?style=flat-square" alt="11,098 tok/s" />
-  <img src="https://img.shields.io/badge/Tests-29%2F29_Passing-2EA043?style=flat-square" alt="29/29 Passing" />
+  <img src="https://img.shields.io/badge/Tests-46%2F46_Passing-2EA043?style=flat-square" alt="46/46 Passing" />
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
 </p>
 
@@ -50,11 +50,11 @@ flowchart LR
 ```text
 ternary-rust-lab/
 ├── assets/          # Visual assets (hero banner)
-├── src/             # Pure-Rust engine (kernels, layers, models, optim, rsi, probe_surgery, eval, benchmark)
+├── src/             # Pure-Rust engine (kernels, layers, models, merge, optim, rsi, probe_surgery, eval, benchmark)
 │   └── bin/
 │       └── gemv_avx2_bench.rs  # Head-to-head AVX2 ternary GEMV benchmark vs. bitnet.cpp TL1/TL2 LUT
 ├── data/            # Public training shards (tinystories_train.txt, gsm8k_train.tsv)
-├── weights/         # Serialized .t158 checkpoints across Phase 1–5 runs
+├── weights/         # Serialized .t158 / .t158v2 checkpoints across Phase 1–5 (incl. v5.1) runs
 ├── experiments.tsv  # Full experiment ledger (Phases 2–6)
 ├── state.json       # Latest run state metadata
 ├── LICENSE          # MIT License (Copyright 2026 Shlok Bendkule)
@@ -225,6 +225,16 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release -- verify weights/p5_d4_nul
 RUSTFLAGS="-C target-cpu=native" cargo run --release -- verify weights/p5_apex_v5_wsd_3k_best.t158
 ```
 
+---
+
+## Phase 5 Wave 3 (`v5.1` — Zero-Gradient Merging, SwiGLU Surgery, `.t158v2` 1.60-bit & Best-of-N)
+
+- **New All-Time Overall Record (`weights/p5w3_ties_merge_best.t158v2`, `240.02 KB`)**: **`26.67` locked held-out** (`+0.84` over `25.83`), `6.25%` `arith_exact`, `10.42%` `algo_exact`, `1.13` `lm_ppl`, **`10.00%` retention (`n=300`)**, `ret_nll = 0.8600` achieved in **0 training steps (`8.1 ms`)** via same-basin TIES/soup FP32 embedding grafting with exact least-squares ternary scale preservation (`0.00e0` `.t158v2` logit parity).
+- **16-Trit Non-Gradient SwiGLU Surgery (`weights/p5w3_probe_surgery_best.t158`)**: Independently matched **`26.67` held-out** (`6.25%` arith, `10.42%` algo, `9.33%` ret, `0.00 pp` drift, `dnll = 0.0000`) in **16 discrete SwiGLU `w_down` trit flips**.
+- **New All-Time Retention & Dev Record (`weights/p5w3_apexmhc_rsi_best.t158v2`, `245.68 KB`)**: `ApexMHC` + B7 + WSD + `bs=12` + Gemma-2 `softcap=30.0` + `EMA=0.995` reached **`10.67%` retention** (`ret_nll = 0.6897`), **`25.56` dev**, `25.00` held-out, `10.42%` algo, `1.12` PPL.
+- **`.t158v2` (`1.60 bits/weight`) + AVX2 LUT GEMV (`packed5_matvec_avx2`)**: Wired end-to-end with `-12.35%` file size (`273.84 KB -> 240.02 KB`), `-19.99%` packed ternary RAM, `0.00e0` logit parity, `1.09x–1.64x` faster isolated GEMV (`12.21 Gw/s`), and honest `0.79x` end-to-end streaming vs register-only 2-bit `packed_row8_dot_avx2` due to L1D LUT contention.
+- **Test-Time Compute (`eval-ttc`, Best-of-N)**: Greedy (`N=1`) strictly dominates multi-step `heldout` (`25.83` vs best sampled `22.50`), while `N=4, T=0.4` lifts short-horizon `retention` by `+1.00 pp` (`10.33%` on `TernaryApexV4`) and `+1.33 pp` (`4.33%` on `ApexMHC`).
+- **Verification**: **46/46** `cargo test --release` unit tests pass (**41** core engine + **5** AVX2 GEMV benchmark) with **0 compiler warnings**.
 ---
 
 ## Phase 6: Multi-Generation RI-TSL v2 Null-Space RSI (Gen 0–Gen 5)

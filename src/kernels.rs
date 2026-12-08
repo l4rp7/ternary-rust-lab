@@ -89,20 +89,11 @@ impl PackedTernary5 {
         let total = self.rows * self.cols;
         let mut out = vec![0i8; total];
         for (chunk_idx, &byte) in self.data.iter().enumerate() {
-            let mut rem = byte;
             let base = chunk_idx * 5;
-            for k in 0..5 {
-                let idx = base + k;
-                if idx >= total {
-                    break;
-                }
-                let d = rem % 3;
-                rem /= 3;
-                out[idx] = match d {
-                    0 => -1,
-                    1 => 0,
-                    _ => 1,
-                };
+            let trits = &LUT5_I8[byte as usize];
+            let end = (base + 5).min(total);
+            for idx in base..end {
+                out[idx] = trits[idx - base];
             }
         }
         out
@@ -112,6 +103,64 @@ impl PackedTernary5 {
         self.data.len() + 4
     }
 }
+
+/// Compile-time 256-entry L1-resident LUT decoding 1 packed 5-trit byte -> 5 ternary weights in {-1, 0, +1}.
+const fn build_lut5_i8() -> [[i8; 5]; 256] {
+    let mut table = [[0i8; 5]; 256];
+    let mut code = 0usize;
+    while code < 243 {
+        let mut rem = code;
+        let mut k = 0usize;
+        while k < 5 {
+            let d = rem % 3;
+            rem /= 3;
+            table[code][k] = if d == 0 {
+                -1
+            } else if d == 1 {
+                0
+            } else {
+                1
+            };
+            k += 1;
+        }
+        code += 1;
+    }
+    table
+}
+
+static LUT5_I8: [[i8; 5]; 256] = build_lut5_i8();
+
+/// 32-byte aligned 256-entry L1-resident FP32 LUT (8 KB) for AVX2/FMA 5-trit decode.
+/// Lanes 0..5 hold {-1.0, 0.0, +1.0}; lanes 5..8 are padded with 0.0 so a single
+/// `_mm256_fmadd_ps(vw, vx, acc)` accumulates 5 weights with zero lane contamination.
+#[repr(C, align(32))]
+struct Lut5F32([[f32; 8]; 256]);
+
+const fn build_lut5_f32() -> Lut5F32 {
+    let mut table = [[0.0f32; 8]; 256];
+    let mut code = 0usize;
+    while code < 243 {
+        let mut rem = code;
+        let mut k = 0usize;
+        while k < 5 {
+            let d = rem % 3;
+            rem /= 3;
+            table[code][k] = if d == 0 {
+                -1.0
+            } else if d == 1 {
+                0.0
+            } else {
+                1.0
+            };
+            k += 1;
+        }
+        code += 1;
+    }
+    Lut5F32(table)
+}
+
+static LUT5_F32: Lut5F32 = build_lut5_f32();
+
 
 /// BitNet b1.58 absmean ternary quantization:
 /// gamma = mean(|W|), W_q = round_clip(W / gamma, -1, 1) in {-1, 0, +1}.
@@ -705,6 +754,477 @@ pub fn packed_ternary_matvec(x: &[f32], packed: &PackedTernary) -> Vec<f32> {
     y
 }
 
+/// Scalar LUT-based 5-trit single-row dot product (bounds-safe for arbitrary base & cols).
+#[inline]
+fn packed5_row_dot_scalar(x: &[f32], data: &[u8], base: usize, cols: usize) -> f32 {
+    if cols == 0 {
+        return 0.0;
+    }
+    let mut acc = 0.0f32;
+    let rem = base % 5;
+    let lead = if rem == 0 { 0 } else { 5 - rem };
+    let prefix = lead.min(cols);
+    if prefix > 0 {
+        let trits = &LUT5_I8[data[base / 5] as usize];
+        for c in 0..prefix {
+            match trits[rem + c] {
+                1 => acc += x[c],
+                -1 => acc -= x[c],
+                _ => {}
+            }
+        }
+    }
+    let mut i = prefix;
+    let mut bi = (base + prefix) / 5;
+    while i + 5 <= cols {
+        let trits = &LUT5_I8[data[bi] as usize];
+        for k in 0..5 {
+            match trits[k] {
+                1 => acc += x[i + k],
+                -1 => acc -= x[i + k],
+                _ => {}
+            }
+        }
+        i += 5;
+        bi += 1;
+    }
+    if i < cols {
+        let trits = &LUT5_I8[data[bi] as usize];
+        for k in 0..(cols - i) {
+            match trits[k] {
+                1 => acc += x[i + k],
+                -1 => acc -= x[i + k],
+                _ => {}
+            }
+        }
+    }
+    acc
+}
+
+/// D5 Track #42+: Single-row AVX2/FMA 5-trit LUT dot product with arbitrary base alignment and scalar tail.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn packed5_row_dot_avx2(x: &[f32], data: &[u8], base: usize, cols: usize) -> f32 {
+    if cols == 0 {
+        return 0.0;
+    }
+    let xp = x.as_ptr();
+    let dp = data.as_ptr();
+    let lut = LUT5_F32.0.as_ptr() as *const f32;
+
+    let rem = base % 5;
+    let lead = if rem == 0 { 0 } else { 5 - rem };
+    let prefix = lead.min(cols);
+    let mut total = 0.0f32;
+    if prefix > 0 {
+        let trits = &LUT5_I8[*dp.add(base / 5) as usize];
+        for c in 0..prefix {
+            match trits[rem + c] {
+                1 => total += *xp.add(c),
+                -1 => total -= *xp.add(c),
+                _ => {}
+            }
+        }
+    }
+
+    let mut acc = _mm256_setzero_ps();
+    let mut i = prefix;
+    let mut bi = (base + prefix) / 5;
+
+    while i + 8 <= cols {
+        let vx = _mm256_loadu_ps(xp.add(i));
+        let b = *dp.add(bi) as usize;
+        let vw = _mm256_load_ps(lut.add(b << 3));
+        acc = _mm256_fmadd_ps(vw, vx, acc);
+        i += 5;
+        bi += 1;
+    }
+
+    total += hsum256_ps(acc);
+
+    while i < cols {
+        let trits = &LUT5_I8[*dp.add(bi) as usize];
+        let take = (cols - i).min(5);
+        for k in 0..take {
+            match trits[k] {
+                1 => total += *xp.add(i + k),
+                -1 => total -= *xp.add(i + k),
+                _ => {}
+            }
+        }
+        i += take;
+        bi += 1;
+    }
+    total
+}
+
+/// D5 Track #42+: 4-row register-blocked AVX2/FMA 5-trit LUT GEMV kernel.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn packed5_row4_dot_avx2(
+    x: &[f32],
+    data: &[u8],
+    bases: [usize; 4],
+    cols: usize,
+) -> [f32; 4] {
+    if cols == 0 {
+        return [0.0; 4];
+    }
+    if (bases[0] % 5) == 0 && (bases[1] % 5) == 0 && (bases[2] % 5) == 0 && (bases[3] % 5) == 0 {
+        let xp = x.as_ptr();
+        let dp = data.as_ptr();
+        let lut = LUT5_F32.0.as_ptr() as *const f32;
+        let r0 = bases[0] / 5;
+        let r1 = bases[1] / 5;
+        let r2 = bases[2] / 5;
+        let r3 = bases[3] / 5;
+
+        let mut a0 = _mm256_setzero_ps();
+        let mut a1 = _mm256_setzero_ps();
+        let mut a2 = _mm256_setzero_ps();
+        let mut a3 = _mm256_setzero_ps();
+
+        let mut i = 0usize;
+        let mut bi = 0usize;
+        while i + 8 <= cols {
+            let vx = _mm256_loadu_ps(xp.add(i));
+            a0 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r0 + bi) as usize) << 3)), vx, a0);
+            a1 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r1 + bi) as usize) << 3)), vx, a1);
+            a2 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r2 + bi) as usize) << 3)), vx, a2);
+            a3 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r3 + bi) as usize) << 3)), vx, a3);
+            i += 5;
+            bi += 1;
+        }
+
+        let mut out = [hsum256_ps(a0), hsum256_ps(a1), hsum256_ps(a2), hsum256_ps(a3)];
+        let rs = [r0, r1, r2, r3];
+        while i < cols {
+            let take = (cols - i).min(5);
+            for r in 0..4 {
+                let trits = &LUT5_I8[*dp.add(rs[r] + bi) as usize];
+                for k in 0..take {
+                    match trits[k] {
+                        1 => out[r] += *xp.add(i + k),
+                        -1 => out[r] -= *xp.add(i + k),
+                        _ => {}
+                    }
+                }
+            }
+            i += take;
+            bi += 1;
+        }
+        out
+    } else {
+        [
+            packed5_row_dot_avx2(x, data, bases[0], cols),
+            packed5_row_dot_avx2(x, data, bases[1], cols),
+            packed5_row_dot_avx2(x, data, bases[2], cols),
+            packed5_row_dot_avx2(x, data, bases[3], cols),
+        ]
+    }
+}
+
+/// D5 Track #42+: 8-row register-blocked AVX2/FMA 5-trit LUT GEMV kernel (fast path for byte-aligned rows).
+/// Loads activation vector vx ONCE and decodes 8 rows (40 ternary weights per vx load, 80 per 2x unrolled iter)
+/// via a 32-byte-aligned 8 KB L1-resident FP32 LUT (`vfmadd231ps` with memory operand).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn packed5_row8_aligned_avx2(
+    x: &[f32],
+    data: &[u8],
+    bases: [usize; 8],
+    cols: usize,
+) -> [f32; 8] {
+    let xp = x.as_ptr();
+    let dp = data.as_ptr();
+    let lut = LUT5_F32.0.as_ptr() as *const f32;
+
+    let r0 = bases[0] / 5;
+    let r1 = bases[1] / 5;
+    let r2 = bases[2] / 5;
+    let r3 = bases[3] / 5;
+    let r4 = bases[4] / 5;
+    let r5 = bases[5] / 5;
+    let r6 = bases[6] / 5;
+    let r7 = bases[7] / 5;
+
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let mut a4 = _mm256_setzero_ps();
+    let mut a5 = _mm256_setzero_ps();
+    let mut a6 = _mm256_setzero_ps();
+    let mut a7 = _mm256_setzero_ps();
+
+    let mut i = 0usize;
+    let mut bi = 0usize;
+
+    // 2x unrolled inner loop: 8 rows x 10 weights = 80 ternary weights per iteration
+    while i + 13 <= cols {
+        let vx0 = _mm256_loadu_ps(xp.add(i));
+        let vx1 = _mm256_loadu_ps(xp.add(i + 5));
+
+        a0 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r0 + bi) as usize) << 3)), vx0, a0);
+        a1 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r1 + bi) as usize) << 3)), vx0, a1);
+        a2 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r2 + bi) as usize) << 3)), vx0, a2);
+        a3 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r3 + bi) as usize) << 3)), vx0, a3);
+        a4 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r4 + bi) as usize) << 3)), vx0, a4);
+        a5 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r5 + bi) as usize) << 3)), vx0, a5);
+        a6 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r6 + bi) as usize) << 3)), vx0, a6);
+        a7 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r7 + bi) as usize) << 3)), vx0, a7);
+
+        let bi1 = bi + 1;
+        a0 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r0 + bi1) as usize) << 3)), vx1, a0);
+        a1 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r1 + bi1) as usize) << 3)), vx1, a1);
+        a2 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r2 + bi1) as usize) << 3)), vx1, a2);
+        a3 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r3 + bi1) as usize) << 3)), vx1, a3);
+        a4 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r4 + bi1) as usize) << 3)), vx1, a4);
+        a5 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r5 + bi1) as usize) << 3)), vx1, a5);
+        a6 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r6 + bi1) as usize) << 3)), vx1, a6);
+        a7 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r7 + bi1) as usize) << 3)), vx1, a7);
+
+        i += 10;
+        bi += 2;
+    }
+
+    while i + 8 <= cols {
+        let vx = _mm256_loadu_ps(xp.add(i));
+        a0 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r0 + bi) as usize) << 3)), vx, a0);
+        a1 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r1 + bi) as usize) << 3)), vx, a1);
+        a2 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r2 + bi) as usize) << 3)), vx, a2);
+        a3 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r3 + bi) as usize) << 3)), vx, a3);
+        a4 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r4 + bi) as usize) << 3)), vx, a4);
+        a5 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r5 + bi) as usize) << 3)), vx, a5);
+        a6 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r6 + bi) as usize) << 3)), vx, a6);
+        a7 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r7 + bi) as usize) << 3)), vx, a7);
+        i += 5;
+        bi += 1;
+    }
+
+    let mut out = [
+        hsum256_ps(a0),
+        hsum256_ps(a1),
+        hsum256_ps(a2),
+        hsum256_ps(a3),
+        hsum256_ps(a4),
+        hsum256_ps(a5),
+        hsum256_ps(a6),
+        hsum256_ps(a7),
+    ];
+
+    let rs = [r0, r1, r2, r3, r4, r5, r6, r7];
+    while i < cols {
+        let take = (cols - i).min(5);
+        for r in 0..8 {
+            let trits = &LUT5_I8[*dp.add(rs[r] + bi) as usize];
+            for k in 0..take {
+                match trits[k] {
+                    1 => out[r] += *xp.add(i + k),
+                    -1 => out[r] -= *xp.add(i + k),
+                    _ => {}
+                }
+            }
+        }
+        i += take;
+        bi += 1;
+    }
+    out
+}
+
+/// D5 Track #42+: 8-row register-blocked AVX2/FMA 5-trit LUT GEMV kernel for unaligned row starts (`cols % 5 != 0`).
+/// Peels 0..4 prefix trits per row, runs full AVX2/FMA across all 8 rows, and finishes with bounds-safe scalar tails.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn packed5_row8_unaligned_avx2(
+    x: &[f32],
+    data: &[u8],
+    bases: [usize; 8],
+    cols: usize,
+) -> [f32; 8] {
+    let xp = x.as_ptr();
+    let dp = data.as_ptr();
+    let lut = LUT5_F32.0.as_ptr() as *const f32;
+
+    let mut out = [0.0f32; 8];
+    let mut leads = [0usize; 8];
+    let mut rs = [0usize; 8];
+
+    for k in 0..8 {
+        let rem = bases[k] % 5;
+        let lead = if rem == 0 { 0 } else { 5 - rem };
+        leads[k] = lead;
+        let prefix = lead.min(cols);
+        if prefix > 0 {
+            let trits = &LUT5_I8[*dp.add(bases[k] / 5) as usize];
+            for c in 0..prefix {
+                match trits[rem + c] {
+                    1 => out[k] += *xp.add(c),
+                    -1 => out[k] -= *xp.add(c),
+                    _ => {}
+                }
+            }
+        }
+        rs[k] = (bases[k] + prefix) / 5;
+    }
+
+    let mut a0 = _mm256_setzero_ps();
+    let mut a1 = _mm256_setzero_ps();
+    let mut a2 = _mm256_setzero_ps();
+    let mut a3 = _mm256_setzero_ps();
+    let mut a4 = _mm256_setzero_ps();
+    let mut a5 = _mm256_setzero_ps();
+    let mut a6 = _mm256_setzero_ps();
+    let mut a7 = _mm256_setzero_ps();
+
+    let (r0, r1, r2, r3, r4, r5, r6, r7) = (rs[0], rs[1], rs[2], rs[3], rs[4], rs[5], rs[6], rs[7]);
+    let (l0, l1, l2, l3, l4, l5, l6, l7) = (leads[0], leads[1], leads[2], leads[3], leads[4], leads[5], leads[6], leads[7]);
+
+    let mut j = 0usize;
+    let mut bi = 0usize;
+    // Since leads[k] <= 4, j + 12 <= cols guarantees leads[k] + j + 8 <= cols for all 8 rows.
+    while j + 12 <= cols {
+        a0 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r0 + bi) as usize) << 3)), _mm256_loadu_ps(xp.add(l0 + j)), a0);
+        a1 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r1 + bi) as usize) << 3)), _mm256_loadu_ps(xp.add(l1 + j)), a1);
+        a2 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r2 + bi) as usize) << 3)), _mm256_loadu_ps(xp.add(l2 + j)), a2);
+        a3 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r3 + bi) as usize) << 3)), _mm256_loadu_ps(xp.add(l3 + j)), a3);
+        a4 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r4 + bi) as usize) << 3)), _mm256_loadu_ps(xp.add(l4 + j)), a4);
+        a5 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r5 + bi) as usize) << 3)), _mm256_loadu_ps(xp.add(l5 + j)), a5);
+        a6 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r6 + bi) as usize) << 3)), _mm256_loadu_ps(xp.add(l6 + j)), a6);
+        a7 = _mm256_fmadd_ps(_mm256_load_ps(lut.add((*dp.add(r7 + bi) as usize) << 3)), _mm256_loadu_ps(xp.add(l7 + j)), a7);
+        j += 5;
+        bi += 1;
+    }
+
+    out[0] += hsum256_ps(a0);
+    out[1] += hsum256_ps(a1);
+    out[2] += hsum256_ps(a2);
+    out[3] += hsum256_ps(a3);
+    out[4] += hsum256_ps(a4);
+    out[5] += hsum256_ps(a5);
+    out[6] += hsum256_ps(a6);
+    out[7] += hsum256_ps(a7);
+
+    // Bounds-safe per-row scalar tail for remaining columns
+    for k in 0..8 {
+        let mut c = leads[k] + j;
+        let mut bk = rs[k] + bi;
+        while c < cols {
+            let trits = &LUT5_I8[*dp.add(bk) as usize];
+            let take = (cols - c).min(5);
+            for t in 0..take {
+                match trits[t] {
+                    1 => out[k] += *xp.add(c + t),
+                    -1 => out[k] -= *xp.add(c + t),
+                    _ => {}
+                }
+            }
+            c += take;
+            bk += 1;
+        }
+    }
+    out
+}
+
+/// D5 Track #42+: Zero-allocation 5-trit (1.60 bits/weight) AVX2/FMA GEMV into caller-provided output buffer.
+/// Uses 8-row register-blocked L1-resident LUT decode (`packed5_row8_aligned_avx2` / `packed5_row8_unaligned_avx2`)
+/// with 4-row/1-row SIMD and bounds-safe scalar tails for arbitrary non-multiple-of-5 / non-multiple-of-8 dims.
+pub fn packed5_matvec_into(x: &[f32], packed: &PackedTernary5, out: &mut [f32]) {
+    let rows = packed.rows;
+    let cols = packed.cols;
+    debug_assert_eq!(x.len(), cols);
+    debug_assert_eq!(out.len(), rows);
+    if rows == 0 {
+        return;
+    }
+    if cols == 0 {
+        for v in out.iter_mut() {
+            *v = 0.0;
+        }
+        return;
+    }
+    let scale = packed.scale;
+    let data = &packed.data;
+    let cols_aligned5 = (cols % 5) == 0;
+
+    #[cfg(target_arch = "x86_64")]
+    let use_avx2_fma = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
+    #[cfg(not(target_arch = "x86_64"))]
+    let use_avx2_fma = false;
+
+    let compute_block = |row_start: usize, y_block: &mut [f32]| {
+        let mut local_o = 0usize;
+        let len = y_block.len();
+        if use_avx2_fma {
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                while local_o + 8 <= len {
+                    let o0 = row_start + local_o;
+                    let bases = [
+                        o0 * cols,
+                        (o0 + 1) * cols,
+                        (o0 + 2) * cols,
+                        (o0 + 3) * cols,
+                        (o0 + 4) * cols,
+                        (o0 + 5) * cols,
+                        (o0 + 6) * cols,
+                        (o0 + 7) * cols,
+                    ];
+                    let dots = if cols_aligned5 {
+                        packed5_row8_aligned_avx2(x, data, bases, cols)
+                    } else {
+                        packed5_row8_unaligned_avx2(x, data, bases, cols)
+                    };
+                    for k in 0..8 {
+                        y_block[local_o + k] = dots[k] * scale;
+                    }
+                    local_o += 8;
+                }
+                while local_o + 4 <= len {
+                    let o0 = row_start + local_o;
+                    let bases = [
+                        o0 * cols,
+                        (o0 + 1) * cols,
+                        (o0 + 2) * cols,
+                        (o0 + 3) * cols,
+                    ];
+                    let dots = packed5_row4_dot_avx2(x, data, bases, cols);
+                    for k in 0..4 {
+                        y_block[local_o + k] = dots[k] * scale;
+                    }
+                    local_o += 4;
+                }
+                while local_o < len {
+                    let o0 = row_start + local_o;
+                    y_block[local_o] = packed5_row_dot_avx2(x, data, o0 * cols, cols) * scale;
+                    local_o += 1;
+                }
+                return;
+            }
+        }
+        for (k, dst) in y_block.iter_mut().enumerate() {
+            let base = (row_start + k) * cols;
+            *dst = packed5_row_dot_scalar(x, data, base, cols) * scale;
+        }
+    };
+
+    if rows >= 128 && rows * cols >= 65536 {
+        out.par_chunks_mut(64).enumerate().for_each(|(c_idx, y_block)| {
+            compute_block(c_idx * 64, y_block);
+        });
+    } else {
+        compute_block(0, out);
+    }
+}
+
+/// Direct packed 5-trit (1.60 bits/weight) ternary matvec using AVX2/FMA L1-resident LUT decode.
+pub fn packed5_matvec_avx2(x: &[f32], packed: &PackedTernary5) -> Vec<f32> {
+    let mut y = vec![0.0f32; packed.rows];
+    packed5_matvec_into(x, packed, &mut y);
+    y
+}
+
+
 /// AVX2 vectorized backward pass for dX[t, i] += dyo * Q[o, i] (pure add/sub, 8 floats/cycle).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
@@ -1029,5 +1549,95 @@ mod tests {
             let p = PackedTernary5::pack(&q, 1, len, 0.5);
             assert_eq!(p.unpack(), q);
         }
+    }
+
+    #[test]
+    fn test_packed5_matvec_avx2_exhaustive_dims_and_parity() {
+        let mut rng = Rng::from_seed(20261208);
+        let cols_list = [1usize, 3, 5, 7, 8, 12, 13, 25, 64, 67, 128];
+        let rows_list = [1usize, 3, 5, 8, 9, 17, 65];
+        let mut worst_fp_diff = 0.0f32;
+        let mut worst_exact_diff = 0.0f32;
+
+        for &cols in &cols_list {
+            for &rows in &rows_list {
+                let x: Vec<f32> = (0..cols).map(|_| rng.next_normal()).collect();
+                let w: Vec<f32> = (0..rows * cols).map(|_| rng.next_normal()).collect();
+                let (q, scale) = quantize_ternary_absmean(&w);
+
+                let p5 = PackedTernary5::pack(&q, rows, cols, scale);
+                assert_eq!(p5.unpack(), q);
+
+                let y_ref = ternary_matmul_scalar_ref(&x, &q, scale, 1, cols, rows);
+                let y_got = packed5_matvec_avx2(&x, &p5);
+                let mut y_into = vec![-999.0f32; rows];
+                packed5_matvec_into(&x, &p5, &mut y_into);
+                assert_eq!(y_got, y_into);
+
+                let max_diff = y_ref
+                    .iter()
+                    .zip(y_got.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                if max_diff > worst_fp_diff {
+                    worst_fp_diff = max_diff;
+                }
+                assert!(
+                    max_diff < 1e-5,
+                    "packed5_matvec_avx2 FP mismatch (rows={}, cols={}): max_diff={:.2e}",
+                    rows,
+                    cols,
+                    max_diff
+                );
+
+                // Exact dyadic inputs -> exact 0.00e0 bit-for-bit parity (zero rounding error)
+                let x_exact: Vec<f32> = (0..cols)
+                    .map(|i| (((i as i32 * 7) % 15) - 7) as f32 * 0.25)
+                    .collect();
+                let p5_exact = PackedTernary5::pack(&q, rows, cols, 0.5);
+                let y_ref_ex = ternary_matmul_scalar_ref(&x_exact, &q, 0.5, 1, cols, rows);
+                let y_got_ex = packed5_matvec_avx2(&x_exact, &p5_exact);
+                let ex_diff = y_ref_ex
+                    .iter()
+                    .zip(y_got_ex.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                if ex_diff > worst_exact_diff {
+                    worst_exact_diff = ex_diff;
+                }
+                assert_eq!(
+                    ex_diff, 0.0,
+                    "packed5_matvec_avx2 exact dyadic mismatch (rows={}, cols={}): diff={:.2e}",
+                    rows, cols, ex_diff
+                );
+            }
+        }
+
+        // Also test Rayon parallel path (rows >= 128 && rows * cols >= 65536) for both aligned & unaligned cols
+        for &(rows, cols) in &[(256usize, 260usize), (257usize, 259usize)] {
+            let x: Vec<f32> = (0..cols).map(|_| rng.next_normal()).collect();
+            let w: Vec<f32> = (0..rows * cols).map(|_| rng.next_normal()).collect();
+            let (q, scale) = quantize_ternary_absmean(&w);
+            let p5 = PackedTernary5::pack(&q, rows, cols, scale);
+            let y_ref = ternary_matmul_scalar_ref(&x, &q, scale, 1, cols, rows);
+            let y_got = packed5_matvec_avx2(&x, &p5);
+            let max_diff = y_ref
+                .iter()
+                .zip(y_got.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "packed5_matvec_avx2 Rayon mismatch (rows={}, cols={}): max_diff={:.2e}",
+                rows,
+                cols,
+                max_diff
+            );
+        }
+
+        println!(
+            "packed5_matvec_avx2 exhaustive grid (77 shapes + Rayon): worst_fp_diff={:.2e}, exact_dyadic_diff={:.2e}",
+            worst_fp_diff, worst_exact_diff
+        );
     }
 }

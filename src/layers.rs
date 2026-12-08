@@ -1,5 +1,6 @@
 use crate::kernels::{
     quantize_ternary_absmean, ste_accum_dw, ternary_backward_dx, ternary_matmul, PackedTernary,
+    PackedTernary5,
 };
 use crate::rng::Rng;
 
@@ -54,6 +55,11 @@ impl BitLinear {
     pub fn pack(&self) -> PackedTernary {
         let (q, sc) = self.effective_ternary();
         PackedTernary::pack(&q, self.out_dim, self.in_dim, sc)
+    }
+
+    pub fn pack5(&self) -> PackedTernary5 {
+        let (q, sc) = self.effective_ternary();
+        PackedTernary5::pack(&q, self.out_dim, self.in_dim, sc)
     }
 
     pub fn forward(&self, x: &[f32], seq_len: usize) -> (Vec<f32>, Vec<i8>, f32) {
@@ -378,6 +384,9 @@ pub struct CausalTernaryConv1d {
     pub w: Vec<f32>, // [d_model, k_size]
     pub dw: Vec<f32>,
     pub locked: Vec<u8>,
+    /// Optional surgical ternary override (non-gradient weight-space programming)
+    pub surgical_q: Option<Vec<i8>>,
+    pub surgical_scale: Option<f32>,
 }
 
 impl CausalTernaryConv1d {
@@ -391,6 +400,8 @@ impl CausalTernaryConv1d {
             w,
             dw: vec![0.0; n],
             locked: vec![0u8; n],
+            surgical_q: None,
+            surgical_scale: None,
         }
     }
 
@@ -402,8 +413,55 @@ impl CausalTernaryConv1d {
         self.dw.fill(0.0);
     }
 
+    pub fn effective_ternary(&self) -> (Vec<i8>, f32) {
+        if let (Some(ref q), Some(sc)) = (&self.surgical_q, self.surgical_scale) {
+            (q.clone(), sc)
+        } else {
+            quantize_ternary_absmean(&self.w)
+        }
+    }
+
+    /// Quantize current weights and commit them into surgical_q for direct weight-space editing
+    pub fn materialize_surgical(&mut self) {
+        if self.surgical_q.is_none() {
+            let (q, sc) = quantize_ternary_absmean(&self.w);
+            self.surgical_q = Some(q);
+            self.surgical_scale = Some(sc);
+        }
+    }
+
+    /// Sync surgical ternary edits back into latent weights so .t158 roundtrip has exact parity
+    pub fn sync_surgical_to_latent(&mut self) {
+        if let (Some(ref q), Some(sc)) = (&self.surgical_q, self.surgical_scale) {
+            let nz = q.iter().filter(|&&v| v != 0).count().max(1) as f32;
+            let p_nz = nz / (q.len().max(1) as f32);
+            let latent_mag = sc / p_nz;
+            for (w_val, &qv) in self.w.iter_mut().zip(q.iter()) {
+                *w_val = (qv as f32) * latent_mag;
+            }
+        }
+        self.surgical_q = None;
+        self.surgical_scale = None;
+    }
+
+    /// Count ternary distribution (-1, 0, +1)
+    pub fn ternary_stats(&self) -> (usize, usize, usize) {
+        let (q, _) = self.effective_ternary();
+        let mut neg = 0;
+        let mut zero = 0;
+        let mut pos = 0;
+        for &v in &q {
+            match v {
+                -1 => neg += 1,
+                1 => pos += 1,
+                _ => zero += 1,
+            }
+        }
+        (neg, zero, pos)
+    }
+
     pub fn forward(&self, x: &[f32], seq_len: usize) -> (Vec<f32>, Vec<i8>, f32) {
-        let (q, sc) = quantize_ternary_absmean(&self.w);
+        let (q, sc) = self.effective_ternary();
         let mut y = vec![0.0f32; seq_len * self.d_model];
         for t in 0..seq_len {
             for c in 0..self.d_model {

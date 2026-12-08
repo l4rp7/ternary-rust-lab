@@ -1,5 +1,5 @@
 use crate::benchmark::VOCAB_SIZE;
-use crate::kernels::PackedTernary;
+use crate::kernels::{PackedTernary, PackedTernary5};
 use crate::layers::{
     AttnCache, BirkhoffMHC2, BirkhoffMHC2Cache, BitLinear, CausalAttention, CausalTernaryConv1d,
     FfnCache, Mamba2Cache, MoeCache, RMSNorm, ReLU2FFN, SparseMoE, SwiGLUCache, TalsgCache,
@@ -952,30 +952,59 @@ impl TernaryModel {
         }
     }
 
-    /// Compute cross-entropy loss & dlogits over target positions (optionally weighting answer tokens higher)
+    /// Compute cross-entropy loss & dlogits over target positions
     pub fn loss_and_grad(
         logits: &[f32],
         targets: &[usize],
         loss_start: usize,
     ) -> (f32, Vec<f32>, usize) {
+        Self::loss_and_grad_softcap(logits, targets, loss_start, 0.0)
+    }
+
+    /// Cross-entropy loss & exact analytical dlogits with optional Gemma-2 logit soft-capping:
+    ///   y = cap * tanh(x / cap),   dy/dx = 1 - tanh(x / cap)^2
+    pub fn loss_and_grad_softcap(
+        logits: &[f32],
+        targets: &[usize],
+        loss_start: usize,
+        softcap: f32,
+    ) -> (f32, Vec<f32>, usize) {
         let seq_len = targets.len();
         let mut dlogits = vec![0.0f32; seq_len * VOCAB_SIZE];
         let mut total_loss = 0.0f32;
         let mut count = 0usize;
+        let use_cap = softcap > 0.0;
+        let inv_cap = if use_cap { 1.0 / softcap } else { 0.0 };
 
         for t in loss_start..seq_len {
             let tgt = targets[t].min(VOCAB_SIZE - 1);
             let row = &logits[t * VOCAB_SIZE..(t + 1) * VOCAB_SIZE];
+            let mut capped = [0.0f32; VOCAB_SIZE];
+            let mut tanh_vals = [0.0f32; VOCAB_SIZE];
             let mut max_v = f32::NEG_INFINITY;
-            for &v in row {
-                if v > max_v {
-                    max_v = v;
+            if use_cap {
+                for i in 0..VOCAB_SIZE {
+                    let tv = (row[i] * inv_cap).tanh();
+                    let cv = softcap * tv;
+                    tanh_vals[i] = tv;
+                    capped[i] = cv;
+                    if cv > max_v {
+                        max_v = cv;
+                    }
+                }
+            } else {
+                for i in 0..VOCAB_SIZE {
+                    let v = row[i];
+                    capped[i] = v;
+                    if v > max_v {
+                        max_v = v;
+                    }
                 }
             }
             let mut sum_e = 0.0f32;
             let mut probs = [0.0f32; VOCAB_SIZE];
             for i in 0..VOCAB_SIZE {
-                let e = (row[i] - max_v).exp();
+                let e = (capped[i] - max_v).exp();
                 probs[i] = e;
                 sum_e += e;
             }
@@ -985,10 +1014,18 @@ impl TernaryModel {
             }
             total_loss -= probs[tgt].max(1e-12).ln();
             let drow = &mut dlogits[t * VOCAB_SIZE..(t + 1) * VOCAB_SIZE];
-            for i in 0..VOCAB_SIZE {
-                drow[i] = probs[i];
+            if use_cap {
+                for i in 0..VOCAB_SIZE {
+                    let dy = if i == tgt { probs[i] - 1.0 } else { probs[i] };
+                    let tv = tanh_vals[i];
+                    drow[i] = dy * (1.0 - tv * tv);
+                }
+            } else {
+                for i in 0..VOCAB_SIZE {
+                    drow[i] = probs[i];
+                }
+                drow[tgt] -= 1.0;
             }
-            drow[tgt] -= 1.0;
             count += 1;
         }
         if count > 0 {
@@ -1000,6 +1037,249 @@ impl TernaryModel {
         } else {
             (0.0, dlogits, 0)
         }
+    }
+
+    /// Update EMA shadow parameters: self = decay * self + (1 - decay) * src
+    pub fn ema_update_from(&mut self, src: &TernaryModel, decay: f32) {
+        let one_m = 1.0 - decay;
+        let blend = |dst: &mut [f32], s: &[f32]| {
+            for (d, &sv) in dst.iter_mut().zip(s.iter()) {
+                *d = decay * (*d) + one_m * sv;
+            }
+        };
+        blend(&mut self.emb, &src.emb);
+        for (db, sb) in self.blocks.iter_mut().zip(src.blocks.iter()) {
+            blend(&mut db.norm1.g, &sb.norm1.g);
+            if let (Some(ref mut da), Some(ref sa)) = (&mut db.attn, &sb.attn) {
+                blend(&mut da.wq.w, &sa.wq.w); da.wq.surgical_q = None; da.wq.surgical_scale = None;
+                blend(&mut da.wk.w, &sa.wk.w); da.wk.surgical_q = None; da.wk.surgical_scale = None;
+                blend(&mut da.wv.w, &sa.wv.w); da.wv.surgical_q = None; da.wv.surgical_scale = None;
+                blend(&mut da.wo.w, &sa.wo.w); da.wo.surgical_q = None; da.wo.surgical_scale = None;
+            }
+            if let (Some(ref mut dm), Some(ref sm)) = (&mut db.mamba2, &sb.mamba2) {
+                blend(&mut dm.in_proj.w, &sm.in_proj.w); dm.in_proj.surgical_q = None; dm.in_proj.surgical_scale = None;
+                blend(&mut dm.conv.w, &sm.conv.w);
+                blend(&mut dm.a_log, &sm.a_log);
+                blend(&mut dm.dt_bias, &sm.dt_bias);
+                blend(&mut dm.d_skip, &sm.d_skip);
+                blend(&mut dm.out_norm.g, &sm.out_norm.g);
+                blend(&mut dm.out_proj.w, &sm.out_proj.w); dm.out_proj.surgical_q = None; dm.out_proj.surgical_scale = None;
+            }
+            if let (Some(ref mut dc), Some(ref sc)) = (&mut db.conv, &sb.conv) {
+                blend(&mut dc.w, &sc.w);
+            }
+            if let (Some(ref mut dp), Some(ref sp)) = (&mut db.post_norm1, &sb.post_norm1) {
+                blend(&mut dp.g, &sp.g);
+            }
+            blend(&mut db.norm2.g, &sb.norm2.g);
+            if let (Some(ref mut df), Some(ref sf)) = (&mut db.ffn, &sb.ffn) {
+                blend(&mut df.w_up.w, &sf.w_up.w); df.w_up.surgical_q = None; df.w_up.surgical_scale = None;
+                blend(&mut df.w_down.w, &sf.w_down.w); df.w_down.surgical_q = None; df.w_down.surgical_scale = None;
+            }
+            if let (Some(ref mut dsw), Some(ref ssw)) = (&mut db.swiglu, &sb.swiglu) {
+                blend(&mut dsw.w_gate.w, &ssw.w_gate.w); dsw.w_gate.surgical_q = None; dsw.w_gate.surgical_scale = None;
+                blend(&mut dsw.w_up.w, &ssw.w_up.w); dsw.w_up.surgical_q = None; dsw.w_up.surgical_scale = None;
+                blend(&mut dsw.w_down.w, &ssw.w_down.w); dsw.w_down.surgical_q = None; dsw.w_down.surgical_scale = None;
+            }
+            if let (Some(ref mut dp), Some(ref sp)) = (&mut db.post_norm2, &sb.post_norm2) {
+                blend(&mut dp.g, &sp.g);
+            }
+            if let (Some(ref mut dmoe), Some(ref smoe)) = (&mut db.moe, &sb.moe) {
+                blend(&mut dmoe.router_w, &smoe.router_w);
+                for (de, se) in dmoe.experts.iter_mut().zip(smoe.experts.iter()) {
+                    blend(&mut de.w_up.w, &se.w_up.w); de.w_up.surgical_q = None; de.w_up.surgical_scale = None;
+                    blend(&mut de.w_down.w, &se.w_down.w); de.w_down.surgical_q = None; de.w_down.surgical_scale = None;
+                }
+            }
+        }
+        for (dg, sg) in self.talsg_gates.iter_mut().zip(src.talsg_gates.iter()) {
+            blend(&mut dg.u, &sg.u);
+            blend(&mut dg.v, &sg.v);
+            blend(&mut dg.alpha, &sg.alpha);
+        }
+        for (dg, sg) in self.mhc_gates.iter_mut().zip(src.mhc_gates.iter()) {
+            blend(&mut dg.res_logit, &sg.res_logit);
+            blend(&mut dg.pre_logit, &sg.pre_logit);
+            blend(&mut dg.post_logit, &sg.post_logit);
+        }
+        if let (Some(ref mut dsn), Some(ref ssn)) = (&mut self.spec_norm, &src.spec_norm) {
+            blend(&mut dsn.g, &ssn.g);
+        }
+        if let (Some(ref mut dsb), Some(ref ssb)) = (&mut self.spec_bank, &src.spec_bank) {
+            blend(&mut dsb.w_up.w, &ssb.w_up.w); dsb.w_up.surgical_q = None; dsb.w_up.surgical_scale = None;
+            blend(&mut dsb.w_down.w, &ssb.w_down.w); dsb.w_down.surgical_q = None; dsb.w_down.surgical_scale = None;
+            blend(&mut self.spec_gate, &src.spec_gate);
+        }
+        blend(&mut self.final_norm.g, &src.final_norm.g);
+        blend(&mut self.lm_head.w, &src.lm_head.w);
+        self.lm_head.surgical_q = None;
+        self.lm_head.surgical_scale = None;
+    }
+
+    /// Flatten all parameter gradients into a single contiguous Vec<f32> (for A-GEM null-space projection)
+    pub fn collect_grad_vec(&self) -> Vec<f32> {
+        let mut g = Vec::with_capacity(self.param_count());
+        g.extend_from_slice(&self.demb);
+        for b in &self.blocks {
+            g.extend_from_slice(&b.norm1.dg);
+            if let Some(ref attn) = b.attn {
+                g.extend_from_slice(&attn.wq.dw);
+                g.extend_from_slice(&attn.wk.dw);
+                g.extend_from_slice(&attn.wv.dw);
+                g.extend_from_slice(&attn.wo.dw);
+            }
+            if let Some(ref m2) = b.mamba2 {
+                g.extend_from_slice(&m2.in_proj.dw);
+                g.extend_from_slice(&m2.conv.dw);
+                g.extend_from_slice(&m2.da_log);
+                g.extend_from_slice(&m2.ddt_bias);
+                g.extend_from_slice(&m2.dd_skip);
+                g.extend_from_slice(&m2.out_norm.dg);
+                g.extend_from_slice(&m2.out_proj.dw);
+            }
+            if let Some(ref cv) = b.conv {
+                g.extend_from_slice(&cv.dw);
+            }
+            if let Some(ref pn1) = b.post_norm1 {
+                g.extend_from_slice(&pn1.dg);
+            }
+            g.extend_from_slice(&b.norm2.dg);
+            if let Some(ref f) = b.ffn {
+                g.extend_from_slice(&f.w_up.dw);
+                g.extend_from_slice(&f.w_down.dw);
+            }
+            if let Some(ref sw) = b.swiglu {
+                g.extend_from_slice(&sw.w_gate.dw);
+                g.extend_from_slice(&sw.w_up.dw);
+                g.extend_from_slice(&sw.w_down.dw);
+            }
+            if let Some(ref pn2) = b.post_norm2 {
+                g.extend_from_slice(&pn2.dg);
+            }
+            if let Some(ref m) = b.moe {
+                g.extend_from_slice(&m.router_dw);
+                for e in &m.experts {
+                    g.extend_from_slice(&e.w_up.dw);
+                    g.extend_from_slice(&e.w_down.dw);
+                }
+            }
+        }
+        for tg in &self.talsg_gates {
+            g.extend_from_slice(&tg.du);
+            g.extend_from_slice(&tg.dv);
+            g.extend_from_slice(&tg.dalpha);
+        }
+        for mg in &self.mhc_gates {
+            g.extend_from_slice(&mg.dres_logit);
+            g.extend_from_slice(&mg.dpre_logit);
+            g.extend_from_slice(&mg.dpost_logit);
+        }
+        if let Some(ref sn) = self.spec_norm {
+            g.extend_from_slice(&sn.dg);
+        }
+        if let Some(ref sb) = self.spec_bank {
+            g.extend_from_slice(&sb.w_up.dw);
+            g.extend_from_slice(&sb.w_down.dw);
+            g.extend_from_slice(&self.dspec_gate);
+        }
+        g.extend_from_slice(&self.final_norm.dg);
+        g.extend_from_slice(&self.lm_head.dw);
+        g
+    }
+
+    /// A-GEM Orthogonal Null-Space Projection:
+    /// If <g, g_ref> < 0, project g <- g - (<g, g_ref> / <g_ref, g_ref>) * g_ref so <g_proj, g_ref> = 0.
+    pub fn project_grad_agem(&mut self, g_ref: &[f32]) -> bool {
+        let g_cur = self.collect_grad_vec();
+        if g_cur.len() != g_ref.len() || g_ref.is_empty() {
+            return false;
+        }
+        let mut dot = 0.0f64;
+        let mut ref_norm2 = 0.0f64;
+        for (&gc, &gr) in g_cur.iter().zip(g_ref.iter()) {
+            dot += (gc as f64) * (gr as f64);
+            ref_norm2 += (gr as f64) * (gr as f64);
+        }
+        if dot >= 0.0 || ref_norm2 <= 1e-18 {
+            return false;
+        }
+        let coeff = (dot / ref_norm2) as f32;
+        let mut off = 0usize;
+        let mut sub_slice = |dst: &mut [f32]| {
+            let n = dst.len();
+            let r = &g_ref[off..off + n];
+            for (d, &rv) in dst.iter_mut().zip(r.iter()) {
+                *d -= coeff * rv;
+            }
+            off += n;
+        };
+        sub_slice(&mut self.demb);
+        for b in &mut self.blocks {
+            sub_slice(&mut b.norm1.dg);
+            if let Some(ref mut attn) = b.attn {
+                sub_slice(&mut attn.wq.dw);
+                sub_slice(&mut attn.wk.dw);
+                sub_slice(&mut attn.wv.dw);
+                sub_slice(&mut attn.wo.dw);
+            }
+            if let Some(ref mut m2) = b.mamba2 {
+                sub_slice(&mut m2.in_proj.dw);
+                sub_slice(&mut m2.conv.dw);
+                sub_slice(&mut m2.da_log);
+                sub_slice(&mut m2.ddt_bias);
+                sub_slice(&mut m2.dd_skip);
+                sub_slice(&mut m2.out_norm.dg);
+                sub_slice(&mut m2.out_proj.dw);
+            }
+            if let Some(ref mut cv) = b.conv {
+                sub_slice(&mut cv.dw);
+            }
+            if let Some(ref mut pn1) = b.post_norm1 {
+                sub_slice(&mut pn1.dg);
+            }
+            sub_slice(&mut b.norm2.dg);
+            if let Some(ref mut f) = b.ffn {
+                sub_slice(&mut f.w_up.dw);
+                sub_slice(&mut f.w_down.dw);
+            }
+            if let Some(ref mut sw) = b.swiglu {
+                sub_slice(&mut sw.w_gate.dw);
+                sub_slice(&mut sw.w_up.dw);
+                sub_slice(&mut sw.w_down.dw);
+            }
+            if let Some(ref mut pn2) = b.post_norm2 {
+                sub_slice(&mut pn2.dg);
+            }
+            if let Some(ref mut m) = b.moe {
+                sub_slice(&mut m.router_dw);
+                for e in &mut m.experts {
+                    sub_slice(&mut e.w_up.dw);
+                    sub_slice(&mut e.w_down.dw);
+                }
+            }
+        }
+        for tg in &mut self.talsg_gates {
+            sub_slice(&mut tg.du);
+            sub_slice(&mut tg.dv);
+            sub_slice(&mut tg.dalpha);
+        }
+        for mg in &mut self.mhc_gates {
+            sub_slice(&mut mg.dres_logit);
+            sub_slice(&mut mg.dpre_logit);
+            sub_slice(&mut mg.dpost_logit);
+        }
+        if let Some(ref mut sn) = self.spec_norm {
+            sub_slice(&mut sn.dg);
+        }
+        if let Some(ref mut sb) = self.spec_bank {
+            sub_slice(&mut sb.w_up.dw);
+            sub_slice(&mut sb.w_down.dw);
+            sub_slice(&mut self.dspec_gate);
+        }
+        sub_slice(&mut self.final_norm.dg);
+        sub_slice(&mut self.lm_head.dw);
+        debug_assert_eq!(off, g_ref.len());
+        true
     }
 
     /// Collect mutable references to all BitLinear layers (for probing, surgery, RI-TSL, packing)
@@ -1040,6 +1320,20 @@ impl TernaryModel {
         out
     }
 
+    /// Collect mutable references to all CausalTernaryConv1d layers (Mamba-2 k=4 short-conv & block conv)
+    pub fn conv_layers_mut(&mut self) -> Vec<(&'static str, &mut CausalTernaryConv1d)> {
+        let mut out = Vec::new();
+        for b in &mut self.blocks {
+            if let Some(ref mut m2) = b.mamba2 {
+                out.push(("mamba2.conv", &mut m2.conv));
+            }
+            if let Some(ref mut cv) = b.conv {
+                out.push(("block.conv", cv));
+            }
+        }
+        out
+    }
+
     pub fn pack_all_ternary(&self) -> Vec<PackedTernary> {
         let mut out = Vec::new();
         for b in &self.blocks {
@@ -1074,6 +1368,43 @@ impl TernaryModel {
             out.push(sb.w_down.pack());
         }
         out.push(self.lm_head.pack());
+        out
+    }
+
+    pub fn pack_all_ternary5(&self) -> Vec<PackedTernary5> {
+        let mut out = Vec::new();
+        for b in &self.blocks {
+            if let Some(ref attn) = b.attn {
+                out.push(attn.wq.pack5());
+                out.push(attn.wk.pack5());
+                out.push(attn.wv.pack5());
+                out.push(attn.wo.pack5());
+            }
+            if let Some(ref m2) = b.mamba2 {
+                out.push(m2.in_proj.pack5());
+                out.push(m2.out_proj.pack5());
+            }
+            if let Some(ref f) = b.ffn {
+                out.push(f.w_up.pack5());
+                out.push(f.w_down.pack5());
+            }
+            if let Some(ref sw) = b.swiglu {
+                out.push(sw.w_gate.pack5());
+                out.push(sw.w_up.pack5());
+                out.push(sw.w_down.pack5());
+            }
+            if let Some(ref m) = b.moe {
+                for e in &m.experts {
+                    out.push(e.w_up.pack5());
+                    out.push(e.w_down.pack5());
+                }
+            }
+        }
+        if let Some(ref sb) = self.spec_bank {
+            out.push(sb.w_up.pack5());
+            out.push(sb.w_down.pack5());
+        }
+        out.push(self.lm_head.pack5());
         out
     }
 
@@ -1125,6 +1456,116 @@ impl TernaryModel {
             }
         }
         seq[prompt_tokens.len()..].to_vec()
+    }
+
+    /// Greedy (temp <= 1e-4) or deterministic temperature + top-p (nucleus) sampling
+    /// returning `(generated_tokens, sum_logprob, mean_logprob)` under the model's
+    /// true un-tempered log-softmax distribution.
+    /// When `temp <= 1e-4`, produces bit-exact identical tokens to `generate(..., 0.0, ...)`.
+    pub fn generate_with_logprob(
+        &self,
+        prompt_tokens: &[usize],
+        max_new: usize,
+        temp: f32,
+        top_p: f32,
+        rng: &mut Rng,
+    ) -> (Vec<usize>, f64, f64) {
+        let mut seq = prompt_tokens.to_vec();
+        let mut sum_logprob = 0.0f64;
+        for _ in 0..max_new {
+            let (logits, _) = self.forward(&seq);
+            let last = &logits[(seq.len() - 1) * VOCAB_SIZE..seq.len() * VOCAB_SIZE];
+            let mut max_v = f32::NEG_INFINITY;
+            for &v in last {
+                if v > max_v {
+                    max_v = v;
+                }
+            }
+            let mut sum_true_e = 0.0f64;
+            for &v in last {
+                sum_true_e += ((v - max_v) as f64).exp();
+            }
+            let log_z_true = sum_true_e.ln();
+
+            let next_tok = if temp <= 1e-4 {
+                let mut best_i = 0;
+                let mut best_v = f32::NEG_INFINITY;
+                for (i, &v) in last.iter().enumerate() {
+                    if v > best_v {
+                        best_v = v;
+                        best_i = i;
+                    }
+                }
+                best_i
+            } else {
+                let mut probs = [0.0f32; VOCAB_SIZE];
+                let mut sum_e = 0.0f32;
+                for i in 0..VOCAB_SIZE {
+                    let e = ((last[i] - max_v) / temp).exp();
+                    probs[i] = e;
+                    sum_e += e;
+                }
+                if top_p > 0.0 && top_p < 1.0 && sum_e > 0.0 {
+                    let inv_sum = 1.0 / sum_e;
+                    let mut idx_probs: [(usize, f32); VOCAB_SIZE] = [(0, 0.0); VOCAB_SIZE];
+                    for i in 0..VOCAB_SIZE {
+                        idx_probs[i] = (i, probs[i] * inv_sum);
+                    }
+                    idx_probs.sort_by(|a, b| {
+                        b.1.partial_cmp(&a.1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .then_with(|| a.0.cmp(&b.0))
+                    });
+                    let mut cum = 0.0f32;
+                    let mut keep = 0usize;
+                    for &(_, p) in &idx_probs {
+                        cum += p;
+                        keep += 1;
+                        if cum >= top_p {
+                            break;
+                        }
+                    }
+                    let keep = keep.max(1);
+                    let r = rng.next_f32() * cum;
+                    let mut acc = 0.0f32;
+                    let mut chosen = idx_probs[0].0;
+                    for &(tok, p) in &idx_probs[..keep] {
+                        acc += p;
+                        if acc >= r {
+                            chosen = tok;
+                            break;
+                        }
+                    }
+                    chosen
+                } else {
+                    let r = rng.next_f32() * sum_e;
+                    let mut acc = 0.0f32;
+                    let mut chosen = 0;
+                    for i in 0..VOCAB_SIZE {
+                        acc += probs[i];
+                        if acc >= r {
+                            chosen = i;
+                            break;
+                        }
+                    }
+                    chosen
+                }
+            };
+
+            let tok_logprob = ((last[next_tok] - max_v) as f64) - log_z_true;
+            sum_logprob += tok_logprob;
+            seq.push(next_tok);
+            if next_tok == crate::benchmark::EOS_ID || next_tok == b';' as usize {
+                break;
+            }
+        }
+        let gen = seq[prompt_tokens.len()..].to_vec();
+        let mean_logprob = if gen.is_empty() {
+            -100.0
+        } else {
+            sum_logprob / (gen.len() as f64)
+        };
+        (gen, sum_logprob, mean_logprob)
     }
 }
 
@@ -1680,5 +2121,137 @@ mod tests {
         let err = vec_rel_l2(&ana, &num);
         println!("End-to-end ApexSSM3to1 emb grad rel_l2 = {:.2e}", err);
         assert!(err < 1e-4, "ApexSSM3to1 emb grad rel_l2 = {:.2e}", err);
+    }
+
+    #[test]
+    fn test_logit_softcap_finite_diff() {
+        // 1. Direct logit soft-cap CE finite-difference grad check (cap = 30.0)
+        let cap = 30.0f32;
+        let seq_len = 3usize;
+        let targets = vec![65usize, 66, 2];
+        let mut rng = Rng::from_seed(20261208);
+        let mut logits: Vec<f32> = (0..seq_len * VOCAB_SIZE)
+            .map(|_| rng.next_normal() * 18.0) // wide logits so tanh curvature is strongly exercised
+            .collect();
+
+        let ce_softcap_f64 = |lg: &[f32]| -> f64 {
+            let mut tot = 0.0f64;
+            for t in 0..seq_len {
+                let row = &lg[t * VOCAB_SIZE..(t + 1) * VOCAB_SIZE];
+                let mut capped = [0.0f64; VOCAB_SIZE];
+                let mut mx = f64::NEG_INFINITY;
+                for i in 0..VOCAB_SIZE {
+                    let c = (cap as f64) * ((row[i] as f64) / (cap as f64)).tanh();
+                    capped[i] = c;
+                    if c > mx { mx = c; }
+                }
+                let mut s = 0.0f64;
+                for i in 0..VOCAB_SIZE { s += (capped[i] - mx).exp(); }
+                tot += mx + s.ln() - capped[targets[t]];
+            }
+            tot / (seq_len as f64)
+        };
+
+        let (_, dlogits, _) = TernaryModel::loss_and_grad_softcap(&logits, &targets, 0, cap);
+        let eps = 5e-3f32;
+        let mut ana = Vec::new();
+        let mut num = Vec::new();
+        for t in 0..seq_len {
+            for &i in &[0usize, 2, 17, 65, 66, 95] {
+                let idx = t * VOCAB_SIZE + i;
+                let orig = logits[idx];
+                let p1 = orig + eps; let m1 = orig - eps;
+                let p2 = orig + 2.0 * eps; let m2 = orig - 2.0 * eps;
+                let h = ((p1 as f64) - (m1 as f64)) * 0.5;
+                logits[idx] = m2; let f_m2 = ce_softcap_f64(&logits);
+                logits[idx] = m1; let f_m1 = ce_softcap_f64(&logits);
+                logits[idx] = p1; let f_p1 = ce_softcap_f64(&logits);
+                logits[idx] = p2; let f_p2 = ce_softcap_f64(&logits);
+                logits[idx] = orig;
+                ana.push(dlogits[idx]);
+                num.push(((f_m2 - 8.0 * f_m1 + 8.0 * f_p1 - f_p2) / (12.0 * h)) as f32);
+            }
+        }
+        let err_direct = vec_rel_l2(&ana, &num);
+
+        // 2. End-to-end ApexMHC + softcap=30.0 embedding finite-difference grad check
+        let tokens = vec![1usize, 65, 66, 67, 68];
+        let targets2 = vec![65usize, 66, 67, 68, 2];
+        let mut m = TernaryModel::new_tiny(ArchKind::ApexMHC, 123);
+        for v in &mut m.emb { *v *= 5.0; }
+        m.zero_grad();
+        let (lg2, cache2) = m.forward(&tokens);
+        let (_, dlg2, _) = TernaryModel::loss_and_grad_softcap(&lg2, &targets2, 0, cap);
+        m.backward(&dlg2, &cache2);
+
+        let ce_e2e_f64 = |lg: &[f32]| -> f64 {
+            let mut tot = 0.0f64;
+            for t in 0..targets2.len() {
+                let row = &lg[t * VOCAB_SIZE..(t + 1) * VOCAB_SIZE];
+                let mut capped = [0.0f64; VOCAB_SIZE];
+                let mut mx = f64::NEG_INFINITY;
+                for i in 0..VOCAB_SIZE {
+                    let c = (cap as f64) * ((row[i] as f64) / (cap as f64)).tanh();
+                    capped[i] = c;
+                    if c > mx { mx = c; }
+                }
+                let mut s = 0.0f64;
+                for i in 0..VOCAB_SIZE { s += (capped[i] - mx).exp(); }
+                tot += mx + s.ln() - capped[targets2[t]];
+            }
+            tot / (targets2.len() as f64)
+        };
+        let mut ana_e2e = Vec::new();
+        let mut num_e2e = Vec::new();
+        let eps2 = 2e-3f32;
+        for &tok in &[1usize, 65, 67] {
+            for d in 0..m.d_model {
+                let idx = tok * m.d_model + d;
+                let orig = m.emb[idx];
+                let p1 = orig + eps2; let m1 = orig - eps2;
+                let p2 = orig + 2.0 * eps2; let m2 = orig - 2.0 * eps2;
+                let h = ((p1 as f64) - (m1 as f64)) * 0.5;
+                m.emb[idx] = m2; let f_m2 = ce_e2e_f64(&m.forward(&tokens).0);
+                m.emb[idx] = m1; let f_m1 = ce_e2e_f64(&m.forward(&tokens).0);
+                m.emb[idx] = p1; let f_p1 = ce_e2e_f64(&m.forward(&tokens).0);
+                m.emb[idx] = p2; let f_p2 = ce_e2e_f64(&m.forward(&tokens).0);
+                m.emb[idx] = orig;
+                ana_e2e.push(m.demb[idx]);
+                num_e2e.push(((f_m2 - 8.0 * f_m1 + 8.0 * f_p1 - f_p2) / (12.0 * h)) as f32);
+            }
+        }
+        let err_e2e = vec_rel_l2(&ana_e2e, &num_e2e);
+        println!("Gemma-2 softcap=30.0 grad rel_l2: direct={:.2e} apex_mhc_e2e={:.2e}", err_direct, err_e2e);
+        assert!(err_direct < 1e-4, "softcap direct grad rel_l2 = {:.2e}", err_direct);
+        assert!(err_e2e < 1e-4, "softcap ApexMHC e2e grad rel_l2 = {:.2e}", err_e2e);
+    }
+
+    #[test]
+    fn test_ema_shadow_and_agem_projection_apex_mhc() {
+        let mut m = TernaryModel::new_tiny(ArchKind::ApexMHC, 42);
+        let mut shadow = m.clone();
+        let orig_e0 = m.emb[0];
+        m.emb[0] = orig_e0 + 2.0;
+        shadow.ema_update_from(&m, 0.995);
+        let expected = 0.995 * orig_e0 + 0.005 * (orig_e0 + 2.0);
+        assert!((shadow.emb[0] - expected).abs() < 1e-6, "EMA mismatch");
+
+        // A-GEM orthogonal projection test on ApexMHC
+        let tokens = vec![1usize, 65, 66, 67];
+        let targets = vec![65usize, 66, 67, 2];
+        m.zero_grad();
+        let (lg, cache) = m.forward(&tokens);
+        let (_, dlg, _) = TernaryModel::loss_and_grad(&lg, &targets, 0);
+        m.backward(&dlg, &cache);
+        let g_orig = m.collect_grad_vec();
+        // Reference grad opposing g_orig
+        let g_ref: Vec<f32> = g_orig.iter().enumerate().map(|(i, &v)| if i % 2 == 0 { -v } else { 0.5 * v }).collect();
+        let dot_before: f64 = g_orig.iter().zip(g_ref.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        assert!(dot_before < 0.0, "expected opposing reference gradient");
+        let projected = m.project_grad_agem(&g_ref);
+        assert!(projected, "A-GEM should project opposing gradient");
+        let g_after = m.collect_grad_vec();
+        let dot_after: f64 = g_after.iter().zip(g_ref.iter()).map(|(&a, &b)| (a as f64) * (b as f64)).sum();
+        assert!(dot_after.abs() < 1e-4, "A-GEM orthogonal dot should be ~0, got {:.2e}", dot_after);
     }
 }

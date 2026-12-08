@@ -1,10 +1,11 @@
-use crate::kernels::PackedTernary;
+use crate::kernels::{PackedTernary, PackedTernary5};
 use crate::layers::BitLinear;
 use crate::models::{ArchKind, TernaryModel};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Write};
 
 const MAGIC: &[u8; 4] = b"T158";
+const MAGIC_V2: &[u8; 4] = b"T152";
 
 fn write_u32<W: Write>(w: &mut W, v: u32) -> std::io::Result<()> {
     w.write_all(&v.to_le_bytes())
@@ -35,17 +36,26 @@ fn read_f32_vec<R: Read>(r: &mut R) -> std::io::Result<Vec<f32>> {
     Ok(out)
 }
 
-fn write_packed_bitlinear<W: Write>(w: &mut W, bl: &BitLinear) -> std::io::Result<()> {
-    let p = bl.pack();
-    write_u32(w, p.rows as u32)?;
-    write_u32(w, p.cols as u32)?;
-    w.write_all(&p.scale.to_le_bytes())?;
-    write_u32(w, p.data.len() as u32)?;
-    w.write_all(&p.data)?;
+fn write_packed_bitlinear<W: Write>(w: &mut W, bl: &BitLinear, v2: bool) -> std::io::Result<()> {
+    if v2 {
+        let p = bl.pack5();
+        write_u32(w, p.rows as u32)?;
+        write_u32(w, p.cols as u32)?;
+        w.write_all(&p.scale.to_le_bytes())?;
+        write_u32(w, p.data.len() as u32)?;
+        w.write_all(&p.data)?;
+    } else {
+        let p = bl.pack();
+        write_u32(w, p.rows as u32)?;
+        write_u32(w, p.cols as u32)?;
+        w.write_all(&p.scale.to_le_bytes())?;
+        write_u32(w, p.data.len() as u32)?;
+        w.write_all(&p.data)?;
+    }
     Ok(())
 }
 
-fn read_packed_into_bitlinear<R: Read>(r: &mut R, bl: &mut BitLinear) -> std::io::Result<()> {
+fn read_packed_into_bitlinear<R: Read>(r: &mut R, bl: &mut BitLinear, v2: bool) -> std::io::Result<()> {
     let rows = read_u32(r)? as usize;
     let cols = read_u32(r)? as usize;
     let mut sb = [0u8; 4];
@@ -54,13 +64,23 @@ fn read_packed_into_bitlinear<R: Read>(r: &mut R, bl: &mut BitLinear) -> std::io
     let dlen = read_u32(r)? as usize;
     let mut data = vec![0u8; dlen];
     r.read_exact(&mut data)?;
-    let packed = PackedTernary {
-        rows,
-        cols,
-        scale,
-        data,
+    let q = if v2 {
+        let packed = PackedTernary5 {
+            rows,
+            cols,
+            scale,
+            data,
+        };
+        packed.unpack()
+    } else {
+        let packed = PackedTernary {
+            rows,
+            cols,
+            scale,
+            data,
+        };
+        packed.unpack()
     };
-    let q = packed.unpack();
     assert_eq!(q.len(), bl.w.len());
     let nz = q.iter().filter(|&&v| v != 0).count().max(1) as f32;
     let p_nz = nz / (q.len().max(1) as f32);
@@ -73,11 +93,10 @@ fn read_packed_into_bitlinear<R: Read>(r: &mut R, bl: &mut BitLinear) -> std::io
     Ok(())
 }
 
-/// Save model in compact 2-bit packed 1.58-bit binary format (.t158)
-pub fn save_packed_model(model: &TernaryModel, path: &str) -> std::io::Result<usize> {
+fn save_packed_model_impl(model: &TernaryModel, path: &str, v2: bool) -> std::io::Result<usize> {
     let file = File::create(path)?;
     let mut w = BufWriter::new(file);
-    w.write_all(MAGIC)?;
+    w.write_all(if v2 { MAGIC_V2 } else { MAGIC })?;
     let name_bytes = model.arch.name().as_bytes();
     write_u32(&mut w, name_bytes.len() as u32)?;
     w.write_all(name_bytes)?;
@@ -86,19 +105,19 @@ pub fn save_packed_model(model: &TernaryModel, path: &str) -> std::io::Result<us
     for b in &model.blocks {
         write_f32_slice(&mut w, &b.norm1.g)?;
         if let Some(ref attn) = b.attn {
-            write_packed_bitlinear(&mut w, &attn.wq)?;
-            write_packed_bitlinear(&mut w, &attn.wk)?;
-            write_packed_bitlinear(&mut w, &attn.wv)?;
-            write_packed_bitlinear(&mut w, &attn.wo)?;
+            write_packed_bitlinear(&mut w, &attn.wq, v2)?;
+            write_packed_bitlinear(&mut w, &attn.wk, v2)?;
+            write_packed_bitlinear(&mut w, &attn.wv, v2)?;
+            write_packed_bitlinear(&mut w, &attn.wo, v2)?;
         }
         if let Some(ref m2) = b.mamba2 {
-            write_packed_bitlinear(&mut w, &m2.in_proj)?;
+            write_packed_bitlinear(&mut w, &m2.in_proj, v2)?;
             write_f32_slice(&mut w, &m2.conv.w)?;
             write_f32_slice(&mut w, &m2.a_log)?;
             write_f32_slice(&mut w, &m2.dt_bias)?;
             write_f32_slice(&mut w, &m2.d_skip)?;
             write_f32_slice(&mut w, &m2.out_norm.g)?;
-            write_packed_bitlinear(&mut w, &m2.out_proj)?;
+            write_packed_bitlinear(&mut w, &m2.out_proj, v2)?;
         }
         if let Some(ref cv) = b.conv {
             write_f32_slice(&mut w, &cv.w)?;
@@ -106,20 +125,20 @@ pub fn save_packed_model(model: &TernaryModel, path: &str) -> std::io::Result<us
         if let Some(ref pn1) = b.post_norm1 { write_f32_slice(&mut w, &pn1.g)?; }
         write_f32_slice(&mut w, &b.norm2.g)?;
         if let Some(ref f) = b.ffn {
-            write_packed_bitlinear(&mut w, &f.w_up)?;
-            write_packed_bitlinear(&mut w, &f.w_down)?;
+            write_packed_bitlinear(&mut w, &f.w_up, v2)?;
+            write_packed_bitlinear(&mut w, &f.w_down, v2)?;
         }
         if let Some(ref sw) = b.swiglu {
-            write_packed_bitlinear(&mut w, &sw.w_gate)?;
-            write_packed_bitlinear(&mut w, &sw.w_up)?;
-            write_packed_bitlinear(&mut w, &sw.w_down)?;
+            write_packed_bitlinear(&mut w, &sw.w_gate, v2)?;
+            write_packed_bitlinear(&mut w, &sw.w_up, v2)?;
+            write_packed_bitlinear(&mut w, &sw.w_down, v2)?;
         }
         if let Some(ref pn2) = b.post_norm2 { write_f32_slice(&mut w, &pn2.g)?; }
         if let Some(ref m) = b.moe {
             write_f32_slice(&mut w, &m.router_w)?;
             for e in &m.experts {
-                write_packed_bitlinear(&mut w, &e.w_up)?;
-                write_packed_bitlinear(&mut w, &e.w_down)?;
+                write_packed_bitlinear(&mut w, &e.w_up, v2)?;
+                write_packed_bitlinear(&mut w, &e.w_down, v2)?;
             }
         }
     }
@@ -137,24 +156,28 @@ pub fn save_packed_model(model: &TernaryModel, path: &str) -> std::io::Result<us
         write_f32_slice(&mut w, &sn.g)?;
     }
     if let Some(ref sb) = model.spec_bank {
-        write_packed_bitlinear(&mut w, &sb.w_up)?;
-        write_packed_bitlinear(&mut w, &sb.w_down)?;
+        write_packed_bitlinear(&mut w, &sb.w_up, v2)?;
+        write_packed_bitlinear(&mut w, &sb.w_down, v2)?;
         write_f32_slice(&mut w, &model.spec_gate)?;
     }
     write_f32_slice(&mut w, &model.final_norm.g)?;
-    write_packed_bitlinear(&mut w, &model.lm_head)?;
+    write_packed_bitlinear(&mut w, &model.lm_head, v2)?;
     w.flush()?;
     let meta = std::fs::metadata(path)?;
     Ok(meta.len() as usize)
 }
 
-/// Load packed 1.58-bit model from .t158 file with bit-exact ternary weight parity
-pub fn load_packed_model(path: &str) -> std::io::Result<TernaryModel> {
-    let file = File::open(path)?;
-    let mut r = BufReader::new(file);
-    let mut magic = [0u8; 4];
-    r.read_exact(&mut magic)?;
-    assert_eq!(&magic, MAGIC, "Invalid .t158 file magic");
+/// Save model in compact 2-bit packed 1.58-bit binary format (.t158)
+pub fn save_packed_model(model: &TernaryModel, path: &str) -> std::io::Result<usize> {
+    save_packed_model_impl(model, path, false)
+}
+
+/// Save model in ultra-compact 5-trits-in-1-byte packed format (.t158v2, 1.60 bits/weight)
+pub fn save_packed_model_v2(model: &TernaryModel, path: &str) -> std::io::Result<usize> {
+    save_packed_model_impl(model, path, true)
+}
+
+fn load_packed_model_with_reader<R: Read>(mut r: R, v2: bool) -> std::io::Result<TernaryModel> {
     let nlen = read_u32(&mut r)? as usize;
     let mut nbuf = vec![0u8; nlen];
     r.read_exact(&mut nbuf)?;
@@ -166,19 +189,19 @@ pub fn load_packed_model(path: &str) -> std::io::Result<TernaryModel> {
     for b in &mut model.blocks {
         b.norm1.g = read_f32_vec(&mut r)?;
         if let Some(ref mut attn) = b.attn {
-            read_packed_into_bitlinear(&mut r, &mut attn.wq)?;
-            read_packed_into_bitlinear(&mut r, &mut attn.wk)?;
-            read_packed_into_bitlinear(&mut r, &mut attn.wv)?;
-            read_packed_into_bitlinear(&mut r, &mut attn.wo)?;
+            read_packed_into_bitlinear(&mut r, &mut attn.wq, v2)?;
+            read_packed_into_bitlinear(&mut r, &mut attn.wk, v2)?;
+            read_packed_into_bitlinear(&mut r, &mut attn.wv, v2)?;
+            read_packed_into_bitlinear(&mut r, &mut attn.wo, v2)?;
         }
         if let Some(ref mut m2) = b.mamba2 {
-            read_packed_into_bitlinear(&mut r, &mut m2.in_proj)?;
+            read_packed_into_bitlinear(&mut r, &mut m2.in_proj, v2)?;
             m2.conv.w = read_f32_vec(&mut r)?;
             m2.a_log = read_f32_vec(&mut r)?;
             m2.dt_bias = read_f32_vec(&mut r)?;
             m2.d_skip = read_f32_vec(&mut r)?;
             m2.out_norm.g = read_f32_vec(&mut r)?;
-            read_packed_into_bitlinear(&mut r, &mut m2.out_proj)?;
+            read_packed_into_bitlinear(&mut r, &mut m2.out_proj, v2)?;
         }
         if let Some(ref mut cv) = b.conv {
             cv.w = read_f32_vec(&mut r)?;
@@ -186,20 +209,20 @@ pub fn load_packed_model(path: &str) -> std::io::Result<TernaryModel> {
         if let Some(ref mut pn1) = b.post_norm1 { pn1.g = read_f32_vec(&mut r)?; }
         b.norm2.g = read_f32_vec(&mut r)?;
         if let Some(ref mut f) = b.ffn {
-            read_packed_into_bitlinear(&mut r, &mut f.w_up)?;
-            read_packed_into_bitlinear(&mut r, &mut f.w_down)?;
+            read_packed_into_bitlinear(&mut r, &mut f.w_up, v2)?;
+            read_packed_into_bitlinear(&mut r, &mut f.w_down, v2)?;
         }
         if let Some(ref mut sw) = b.swiglu {
-            read_packed_into_bitlinear(&mut r, &mut sw.w_gate)?;
-            read_packed_into_bitlinear(&mut r, &mut sw.w_up)?;
-            read_packed_into_bitlinear(&mut r, &mut sw.w_down)?;
+            read_packed_into_bitlinear(&mut r, &mut sw.w_gate, v2)?;
+            read_packed_into_bitlinear(&mut r, &mut sw.w_up, v2)?;
+            read_packed_into_bitlinear(&mut r, &mut sw.w_down, v2)?;
         }
         if let Some(ref mut pn2) = b.post_norm2 { pn2.g = read_f32_vec(&mut r)?; }
         if let Some(ref mut m) = b.moe {
             m.router_w = read_f32_vec(&mut r)?;
             for e in &mut m.experts {
-                read_packed_into_bitlinear(&mut r, &mut e.w_up)?;
-                read_packed_into_bitlinear(&mut r, &mut e.w_down)?;
+                read_packed_into_bitlinear(&mut r, &mut e.w_up, v2)?;
+                read_packed_into_bitlinear(&mut r, &mut e.w_down, v2)?;
             }
         }
     }
@@ -217,13 +240,39 @@ pub fn load_packed_model(path: &str) -> std::io::Result<TernaryModel> {
         sn.g = read_f32_vec(&mut r)?;
     }
     if let Some(ref mut sb) = model.spec_bank {
-        read_packed_into_bitlinear(&mut r, &mut sb.w_up)?;
-        read_packed_into_bitlinear(&mut r, &mut sb.w_down)?;
+        read_packed_into_bitlinear(&mut r, &mut sb.w_up, v2)?;
+        read_packed_into_bitlinear(&mut r, &mut sb.w_down, v2)?;
         model.spec_gate = read_f32_vec(&mut r)?;
     }
     model.final_norm.g = read_f32_vec(&mut r)?;
-    read_packed_into_bitlinear(&mut r, &mut model.lm_head)?;
+    read_packed_into_bitlinear(&mut r, &mut model.lm_head, v2)?;
     Ok(model)
+}
+
+/// Load packed 1.58-bit model from either .t158 (v1, 2-bit) or .t158v2 (v2, 5-trit) with bit-exact ternary weight parity.
+pub fn load_packed_model(path: &str) -> std::io::Result<TernaryModel> {
+    let file = File::open(path)?;
+    let mut r = BufReader::new(file);
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    let v2 = if &magic == MAGIC {
+        false
+    } else if &magic == MAGIC_V2 {
+        true
+    } else {
+        panic!("Invalid .t158/.t158v2 file magic: {:?}", magic);
+    };
+    load_packed_model_with_reader(r, v2)
+}
+
+/// Load packed 1.58-bit model strictly from a .t158v2 (5-trits-in-1-byte) file.
+pub fn load_packed_model_v2(path: &str) -> std::io::Result<TernaryModel> {
+    let file = File::open(path)?;
+    let mut r = BufReader::new(file);
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic)?;
+    assert_eq!(&magic, MAGIC_V2, "Invalid .t158v2 file magic");
+    load_packed_model_with_reader(r, true)
 }
 
 
@@ -521,5 +570,101 @@ mod tests {
         println!("ApexSSM3to1 parity: .t158 ({:.1} KB) max_diff={:.2e} | .fp32 max_diff={:.2e}", b1 as f64 / 1024.0, d1, d2);
         assert_eq!(d1, 0.0);
         assert_eq!(d2, 0.0);
+    }
+
+    #[test]
+    fn test_t158v2_all_arches_exact_parity_and_size_savings() {
+        let toks = vec![1usize, 67, 65, 76, 67, 32, 50, 43, 51];
+        let arches = [
+            ArchKind::TernaryApexV4,
+            ArchKind::ApexMHC,
+            ArchKind::TernaryMamba2,
+            ArchKind::ApexSSM3to1,
+            ArchKind::SparseMoEBitNet,
+        ];
+        for &arch in &arches {
+            let model = TernaryModel::new(arch, 42);
+            let p_v1 = format!("/var/tmp/test_v2_cmp_{}.t158", arch.name());
+            let p_v2 = format!("/var/tmp/test_v2_cmp_{}.t158v2", arch.name());
+            let b1 = save_packed_model(&model, &p_v1).expect("save v1");
+            let b2 = save_packed_model_v2(&model, &p_v2).expect("save v2");
+            assert!(
+                b2 < b1,
+                "{}: expected .t158v2 ({}) < .t158 ({})",
+                arch.name(),
+                b2,
+                b1
+            );
+
+            let m_v1 = load_any_model(&p_v1).expect("load v1 via load_any_model");
+            let m_v2_auto = load_any_model(&p_v2).expect("load v2 via load_any_model");
+            let m_v2_strict = load_packed_model_v2(&p_v2).expect("load v2 strict");
+            let _ = std::fs::remove_file(&p_v1);
+            let _ = std::fs::remove_file(&p_v2);
+
+            let (l0, _) = model.forward(&toks);
+            let (l1, _) = m_v1.forward(&toks);
+            let (l2, _) = m_v2_auto.forward(&toks);
+            let (l3, _) = m_v2_strict.forward(&toks);
+
+            let d1 = l0.iter().zip(l1.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let d2 = l0.iter().zip(l2.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let d3 = l0.iter().zip(l3.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            let saved_pct = 100.0 * ((b1 - b2) as f64) / (b1 as f64);
+            println!(
+                "{}: .t158={:.2} KB -> .t158v2={:.2} KB (-{:.2}%) | max_diff v1={:.2e} v2={:.2e}",
+                arch.name(),
+                b1 as f64 / 1024.0,
+                b2 as f64 / 1024.0,
+                saved_pct,
+                d1,
+                d2
+            );
+            assert_eq!(d1, 0.0);
+            assert_eq!(d2, 0.0);
+            assert_eq!(d3, 0.0);
+        }
+    }
+
+    #[test]
+    fn test_t158v2_real_checkpoint_roundtrip_exact_parity() {
+        let ckpts = [
+            "weights/p5_d4_nullspace_rsi_best.t158",
+            "weights/p5_apex_v5_wsd_3k_best.t158",
+        ];
+        let toks = vec![1usize, 67, 65, 76, 67, 32, 40, 49, 50, 43, 56, 41, 42, 51];
+        for (idx, ckpt) in ckpts.iter().enumerate() {
+            if !std::path::Path::new(ckpt).exists() {
+                continue;
+            }
+            let b1 = std::fs::metadata(ckpt).expect("meta v1").len() as usize;
+            let m_v1 = load_any_model(ckpt).expect("load real v1 checkpoint");
+            let p_v2 = format!("/var/tmp/test_real_ckpt_{}.t158v2", idx);
+            let b2 = save_packed_model_v2(&m_v1, &p_v2).expect("save real v2");
+            let m_v2 = load_any_model(&p_v2).expect("reload real v2");
+            let _ = std::fs::remove_file(&p_v2);
+
+            let (l1, _) = m_v1.forward(&toks);
+            let (l2, _) = m_v2.forward(&toks);
+            let max_diff = l1
+                .iter()
+                .zip(l2.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            println!(
+                "Real ckpt {} ({}): {} B ({:.2} KB) -> {} B ({:.2} KB, saved {} B / {:.2}%) | max_logit_diff={:.2e}",
+                ckpt,
+                m_v1.arch.name(),
+                b1,
+                b1 as f64 / 1024.0,
+                b2,
+                b2 as f64 / 1024.0,
+                b1 - b2,
+                100.0 * (b1 - b2) as f64 / b1 as f64,
+                max_diff
+            );
+            assert!(b2 < b1);
+            assert_eq!(max_diff, 0.0, "Real checkpoint .t158v2 round-trip diff={:.2e}", max_diff);
+        }
     }
 }

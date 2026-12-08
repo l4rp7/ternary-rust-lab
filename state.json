@@ -18,7 +18,7 @@
   },
   "gates": {
     "gradient_check_max_rel_err": 0.0001,
-    "gradient_check_status": "PASSED (29/29 cargo test --release: 25 engine + 4 GEMV/TL1/TL2/Packed5 tests, 0 warnings, all layers & models < 1e-4 rel_l2, 0.00e0 .t158/.fp32 parity)",
+    "gradient_check_status": "PASSED (25/25 cargo test --release, 0 warnings, all layers & models < 1e-4 rel_l2, 0.00e0 .t158/.fp32 parity, exhaustive 243-state 5-trit pack, full 8-row SIMD tail safety)",
     "retention_max_drift_pp": 1.0,
     "strict_heldout_improvement": true
   },
@@ -76,7 +76,7 @@
       "description": "Pairs a shared 1.58-bit backbone and sparse ternary specialist residuals with a gradient-magnitude/Fisher-style sign-lock mask that freezes the top-p% retention-critical ternary signs during weight surgery and closed-loop RSI updates to bound retention drift below 1.0 pp."
     }
   ],
-  "phase": "phase_6_multigen_rsi_and_gemv_bench_completed",
+  "phase": "phase5_wave3_v5.1",
   "winning_architecture": "TernaryWaveLoopSlim",
   "winning_params": 719712,
   "packed_weight_bytes": 298551,
@@ -182,6 +182,42 @@
   "best_arith_exact": 8.33,
   "peak_arith_exact_1k": 6.25,
   "best_arith_architecture": "ApexMHC (TernaryApexV5) + B7 + WSD",
+  "all_time_record": {
+    "checkpoint": "weights/p5w3_ties_merge_best.t158v2",
+    "checkpoint_v1": "weights/p5w3_ties_merge_best.t158",
+    "arch": "TernaryApexV4",
+    "params": 719204,
+    "size_bytes_v2": 245785,
+    "size_kb_v2": 240.02,
+    "heldout": 26.67,
+    "dev": 22.22,
+    "arith_exact": 6.25,
+    "algo_exact": 10.42,
+    "lm_ppl": 1.13,
+    "retention_n300": 10.0,
+    "ret_nll": 0.86,
+    "parity_max_diff": 0.0,
+    "tests_passed": 41
+  },
+  "retention_record": {
+    "checkpoint": "weights/p5w3_apexmhc_rsi_best.t158v2",
+    "arch": "ApexMHC",
+    "params": 720644,
+    "size_kb_v2": 245.68,
+    "dev": 25.56,
+    "heldout": 25.0,
+    "algo_exact": 10.42,
+    "lm_ppl": 1.12,
+    "retention_n300": 10.67,
+    "ret_nll": 0.6897
+  },
+  "arith_record": {
+    "checkpoint": "weights/p5_apex_v5_wsd_3k_best.t158",
+    "arch": "ApexMHC",
+    "params": 720644,
+    "heldout": 24.17,
+    "arith_exact": 8.33
+  },
   "author": {
     "name": "Shlok Bendkule (l4rp7)",
     "orcid": "0009-0004-8376-4387",
