@@ -15,6 +15,7 @@
   <img src="https://img.shields.io/badge/Peak_Throughput-11%2C098_tok%2Fs-1F6FEB?style=flat-square" alt="11,098 tok/s" />
   <img src="https://img.shields.io/badge/Tests-46%2F46_Passing-2EA043?style=flat-square" alt="46/46 Passing" />
   <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
+  <a href="https://doi.org/10.5281/zenodo.25083207"><img src="https://zenodo.org/badge/DOI/10.5281/zenodo.25083207.svg" alt="DOI 10.5281/zenodo.25083207" /></a>
 </p>
 
 <p align="center">
