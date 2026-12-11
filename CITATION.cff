@@ -12,7 +12,7 @@ repository-code: "https://github.com/l4rp7/ternary-rust-lab"
 url: "https://l4rp7.github.io/"
 license: MIT
 version: "0.2.0"
-date-released: "2026-12-06"
+date-released: "2026-12-11"
 keywords:
   - ternary neural networks
   - BitNet b1.58
