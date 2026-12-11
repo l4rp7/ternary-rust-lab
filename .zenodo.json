@@ -1,0 +1,19 @@
+{
+  "title": "ternary_rust_lab: Pure-Rust 1.58-Bit Ternary Neural Architecture, AVX2/FMA SIMD Kernel, and Continual-Learning Testbed",
+  "upload_type": "software",
+  "description": "Pure-Rust, CPU-scale 1.58-bit ternary neural network architecture, AVX2/FMA SIMD GEMV kernel, and continual-learning testbed.",
+  "creators": [
+    {
+      "name": "Bendkule, Shlok",
+      "orcid": "0009-0004-8376-4387"
+    }
+  ],
+  "license": "MIT",
+  "keywords": [
+    "ternary neural networks",
+    "BitNet b1.58",
+    "AVX2 SIMD",
+    "continual learning",
+    "Rust"
+  ]
+}
