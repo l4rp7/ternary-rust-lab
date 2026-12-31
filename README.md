@@ -84,7 +84,7 @@ Measured on a 2-core Intel Xeon Platinum 8481C VM (7.8 GiB RAM, `rustc 1.100.1`,
 
 - **Packed AVX2/FMA inference (`91` -> `11,098 tok/s` peak, `9,477 tok/s` live):** 4 ternary weights per byte (`{-1, 0, +1}`), eliminating floating-point weight multiplies in `BitLinear` forward passes and lifting single-VM throughput from `91 tok/s` (unoptimized tournament baseline) to `2,347 tok/s` on `TernaryWaveLoopSlim` (`2,184 tok/s` on 2.46M `SparseMoEBitNet`).
 - **`6.05x` training speedup:** Vectorized AVX2/FMA forward/backward kernels and cache-friendly layouts across the pure-Rust STE training loop.
-- **`25/25` release tests & finite-difference gradient checks `< 1e-4`:** Verified end-to-end analytical vs. numerical gradients across `BitLinear`, `RMSNorm`, attention, short-conv, TALSG loop gates, and MoE routing.
+- **`46/46` release tests & finite-difference gradient checks `< 1e-4`:** Verified end-to-end analytical vs. numerical gradients across `BitLinear`, `RMSNorm`, attention, short-conv, TALSG loop gates, and MoE routing.
 - **`0.00e0` `.t158` / `.fp32` parity:** Exact bit-for-bit forward logit parity between full-precision latent checkpoints (`.fp32`) and 2-bit packed ternary checkpoints (`.t158`).
 - **Full scalar tail-loop safety:** Every AVX2/FMA SIMD inner loop falls back to an exact scalar tail loop, ensuring correctness for arbitrary hidden/vocab/expert dimensions (not restricted to multiples of 8 or 32).
 
@@ -156,7 +156,7 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release -- infer weights/rematch_wa
 - [Sparks of Weight-Space Programming](https://rikiyat.github.io/blog/weight-space-programming/)
 - [Why Do Neural Networks Forget: A Study of Collapse in Continual Learning](https://arxiv.org/abs/2603.04580)
 
-## Phase 4 Swarm Ablation & `TernaryApexV4` Grand Tournament
+## Phase 4 Architecture Ablation & `TernaryApexV4` Grand Tournament
 
 Nine isolated Pure Rust tracks (Divisions A & B, matched to ~720K params) plus the D16 4-row register-blocked AVX2 packed GEMV kernel (`packed_row4_dot_avx2`) were gradient-checked (`< 1e-4`), parity-verified (`0.00e0`), and benchmarked on the locked FNV-1a splits (`heldout_n = 128`, `retention_n = 300`). Combining the #1 sequence mixer/speed winner (**A2 `TernaryMamba2`**) with the #1 FFN/normalization winner (**B9 `TernarySwiGLUFFN` + `Sandwich-Norm`**) produced **`TernaryApexV4`** (`719,204` params, `273.8 KB` packed `.t158`).
 
@@ -166,22 +166,22 @@ Nine isolated Pure Rust tracks (Divisions A & B, matched to ~720K params) plus t
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | **`TernaryApexV4` + B7** | **Phase 4 Synthesis + B7** | **719,204** | **3,000** | **25.00** | **4.17%** | **8.33%** | **1.13** | **8.00%** | **0.858** | **3,971** (3,673 idle) | **ALL-TIME RECORD** |
 | `TernaryApexV4` + B7 | Phase 4 Synthesis + B7 | 719,204 | 1,000 | 22.13 | **6.25%** | 2.08% | 1.37 | 3.67% | 1.102 | 2,517 | KEEP |
-| `TernaryWaveLoopSlim` + B7 | Swarm B7 (Carry-Bit Curr.) | 719,712 | 400 | 21.89 | 4.17% | 2.08% | 1.32 | 2.33% | 1.109 | 1,965 | WIN |
+| `TernaryWaveLoopSlim` + B7 | Track B7 (Carry-Bit Curr.) | 719,712 | 400 | 21.89 | 4.17% | 2.08% | 1.32 | 2.33% | 1.109 | 1,965 | WIN |
 | `TernaryApexV4` | Phase 4 Synthesis | 719,204 | 3,000 | 23.33 | 0.00% | 8.33% | 1.12 | 7.67% | 0.839 | 4,092 | KEEP |
 | **`TernaryMamba2`** | **Phase 4 (A2)** | **720,164** | **1,000** | **21.67** | **2.08%** | **2.08%** | **1.15** | **4.33%** | **0.976** | **4,655** | **KEEP** |
 | `TernaryApexV4` | Phase 4 Synthesis | 719,204 | 1,000 | 21.67 | 2.08% | 2.08% | 1.15 | 3.33% | 1.014 | 4,092 | KEEP |
 | `TernaryWaveLoopSlim` | Phase 3a + D16 AVX2 | 719,712 | 1,000 | 21.67 | 0.00% | 4.17% | 1.21 | 3.00% | 1.100 | 3,510 | Baseline |
-| `TernaryWaveSwiGLUQK` | Swarm B9 (SwiGLU+QK+Sand) | 719,824 | 400 | 21.67 | 2.08% | 2.08% | 1.18 | 3.33% | 1.033 | 1,263 | WIN |
-| `TernaryPonderLoop` | Swarm A6 (3-pass Ponder) | 720,837 | 400 | 20.76 | 2.08% | 2.08% | 1.34 | 1.00% | 1.123 | 1,414 | WIN |
-| `TernaryConvHybrid` | Swarm A5 (Conv+SWA) | 721,024 | 400 | 19.26 | 0.00% | 2.08% | 1.39 | 1.00% | 1.068 | 1,600 | WIN |
-| `TernaryMHC` | Swarm B8 (2-stream mHC) | 722,848 | 400 | 18.18 | 0.00% | 2.08% | 1.48 | 1.67% | 1.113 | 1,846 | WIN |
-| `TernaryDeltaNet` | Swarm A1 (Gated Delta) | 722,896 | 400 | 10.81 | 0.00% | 2.08% | 2.57 | 1.33% | 1.152 | **5,668** | WIN (Speed) |
-| `TernaryRWKV7` | Swarm A3 (Dynamic WKV) | 720,192 | 400 | 9.71 | 0.00% | 2.08% | 2.89 | 3.00% | 1.062 | 547 | WIN vs Base |
+| `TernaryWaveSwiGLUQK` | Track B9 (SwiGLU+QK+Sand) | 719,824 | 400 | 21.67 | 2.08% | 2.08% | 1.18 | 3.33% | 1.033 | 1,263 | WIN |
+| `TernaryPonderLoop` | Track A6 (3-pass Ponder) | 720,837 | 400 | 20.76 | 2.08% | 2.08% | 1.34 | 1.00% | 1.123 | 1,414 | WIN |
+| `TernaryConvHybrid` | Track A5 (Conv+SWA) | 721,024 | 400 | 19.26 | 0.00% | 2.08% | 1.39 | 1.00% | 1.068 | 1,600 | WIN |
+| `TernaryMHC` | Track B8 (2-stream mHC) | 722,848 | 400 | 18.18 | 0.00% | 2.08% | 1.48 | 1.67% | 1.113 | 1,846 | WIN |
+| `TernaryDeltaNet` | Track A1 (Gated Delta) | 722,896 | 400 | 10.81 | 0.00% | 2.08% | 2.57 | 1.33% | 1.152 | **5,668** | WIN (Speed) |
+| `TernaryRWKV7` | Track A3 (Dynamic WKV) | 720,192 | 400 | 9.71 | 0.00% | 2.08% | 2.89 | 3.00% | 1.062 | 547 | WIN vs Base |
 | `BaselineBitNetSlim` | Phase 3a Control | 719,808 | 1,000 | 4.17 | 2.08% | 2.08% | 10.28 | 0.33% | 1.347 | 2,299 | Control |
-| `TernarySharedMoESlim` | Swarm B10 (1+6 MoE) | 719,532 | 400 | 3.22 | 2.08% | 0.00% | 10.75 | 0.67% | 1.276 | 3,499 | LOSS (Logged) |
-| `TernaryMLA` | Swarm A4 (Low-Rank KV) | 719,808 | 400 | 2.12 | 0.00% | 0.00% | 12.13 | 0.00% | 1.401 | 3,881 | FAIL (Logged) |
+| `TernarySharedMoESlim` | Track B10 (1+6 MoE) | 719,532 | 400 | 3.22 | 2.08% | 0.00% | 10.75 | 0.67% | 1.276 | 3,499 | LOSS (Logged) |
+| `TernaryMLA` | Track A4 (Low-Rank KV) | 719,808 | 400 | 2.12 | 0.00% | 0.00% | 12.13 | 0.00% | 1.401 | 3,881 | FAIL (Logged) |
 
-### Key Swarm Takeaways
+### Key Ablation Takeaways
 - **Local ternary short-conv (`k=4`) is decisive at byte-level 1.58-bit scale:** Every top-6 architecture includes causal ternary short-convolution; architectures without it (`BaselineBitNetSlim`, `TernarySharedMoESlim`, `TernaryMLA`) stalled above `10.0` LM PPL.
 - **Compounded double-ternary projections degrade quality (`A4 TernaryMLA` negative result):** Quantizing both `W_dkv` and `W_uk`/`W_uv` in series boosted throughput (+48%) but collapsed held-out score to `2.12` (`PPL 12.13`).
 - **D16 4-row register-blocked AVX2 packed GEMV (`packed_row4_dot_avx2`):** Lifted `TernaryWaveLoopSlim` inference +49.6% (`2,347 → 3,510 tok/s`) and drove `TernaryMamba2` to **`4,655 tok/s`** and `TernaryDeltaNet` to **`5,668 tok/s`** with zero float multiplies and full scalar tail safety (`25/25` release tests, `0` warnings).
@@ -193,9 +193,9 @@ RUSTFLAGS="-C target-cpu=native" cargo run --release -- verify weights/p4_apex_v
 RUSTFLAGS="-C target-cpu=native" cargo run --release -- showcase weights/p4_apex_v4_b7_3k_best.t158
 ```
 
-## Phase 5 Mega-Swarm & `TernaryApexV5` Results
+## Phase 5 Multi-Track Ablation & `TernaryApexV5` Results
 
-Across two coordinated parallel swarm waves (10 multi-track subagents covering Divisions 1–5), every candidate was gated on all five hard requirements (`25/25` `cargo test --release`, `0` warnings, `< 1e-4` finite-difference gradient checks, `0.00e0` `.t158`/`.fp32` parity, and full SIMD tail safety).
+Across two coordinated multi-track experimental sweeps (Divisions 1–5), every candidate was gated on all five hard requirements (`25/25` `cargo test --release`, `0` warnings, `< 1e-4` finite-difference gradient checks, `0.00e0` `.t158`/`.fp32` parity, and full SIMD tail safety).
 
 ### Phase 5 Highlights & Leaderboard (Locked `heldout_n = 128`, `retention_n = 300`)
 
